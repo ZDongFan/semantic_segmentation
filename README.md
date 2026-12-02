@@ -1,4 +1,4 @@
-# LandCoverClassification 地物分类 QGIS 插件
+# 铁路工程地质智能遥感解译系统 QGIS 插件
 
 这是一个面向 QGIS 3.44+ 的语义分割插件，可对当前栅格图层或本地影像执行基于 PyTorch bundle 的遥感滑坡 / 地物语义分割，并将结果组织为“类别栅格 -> 草稿矢量 -> 最终成果”的人工编辑流程。推理生成草稿层后，插件支持基于 SAM2.1 Base+ 的 AI 辅助编辑，用正负点提示生成 mask 预览，并将结果追加到现有草稿图层。
 
@@ -28,7 +28,7 @@
 3. 运行 `land_cover_classification/vendor/sam_runtime/create_sam_venv.bat` 或 `bash land_cover_classification/vendor/sam_runtime/create_sam_venv.sh` 创建插件统一运行环境，也可在打开插件后的安装引导中点击“开始安装”。
 4. 将训练仓导出的 PyTorch bundle 子目录放入 `land_cover_classification/models/semantic_segmentation/`。
 5. 如需使用 AI 辅助编辑，准备 `land_cover_classification/models/sam2/sam2.1_hiera_base_plus.pt`。
-6. 重启 QGIS，并在插件管理器中启用 `LandCoverClassification`。
+6. 重启 QGIS，并在插件管理器中启用“铁路工程地质智能遥感解译系统”。
 
 安装入口下载固定的独立 CPython 3.12.12（构建 20251014），创建唯一 venv；不依赖 QGIS/系统 Python。缺少环境时插件可引导安装，也可手动执行 `.bat` 或 `bash create_sam_venv.sh`，实时日志和取消使用相同流程。通用包默认清华镜像，`PIP_INDEX_URL` 可覆盖；Windows/Linux 保留隔离的 `SAM_TORCH_*` 源与 CUDA/CPU 回退，macOS 使用官方 PyPI 并按 CPU 验证。macOS Intel 当前存在官方 Torch/SAM2 依赖冲突。已有环境只验证，不自动删除、修复或重装；模型由外部提供。平台实测范围、固定资产和日志位置见 [安装文档](docs/install.md)。
 

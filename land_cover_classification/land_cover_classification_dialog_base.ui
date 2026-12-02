@@ -11,7 +11,7 @@
    </rect>
   </property>
   <property name="windowTitle">
-   <string>地物分类</string>
+   <string>铁路工程地质智能遥感解译系统</string>
   </property>
   <layout class="QVBoxLayout" name="rootLayout">
    <item>

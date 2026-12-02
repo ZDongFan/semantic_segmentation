@@ -70,7 +70,7 @@ class LandCoverClassification:
 
         # 实例属性声明
         self.actions = []
-        self.menu = self.tr(u'&地物分类')
+        self.menu = self.tr(u'&铁路工程地质智能遥感解译系统')
 
         # 标记插件是否是当前 QGIS 会话中第一次启动
         # 必须在 initGui() 中赋值,以便插件重载后仍生效
@@ -167,7 +167,7 @@ class LandCoverClassification:
         icon_path = ':/plugins/land_cover_classification/icon.png'
         self.add_action(
             icon_path,
-            text=self.tr(u'地物分类'),
+            text=self.tr(u'铁路工程地质智能遥感解译系统'),
             callback=self.run,
             parent=self.iface.mainWindow())
 
@@ -182,7 +182,7 @@ class LandCoverClassification:
             self.dlg.close()
         for action in self.actions:
             self.iface.removePluginMenu(
-                self.tr(u'&地物分类'),
+                self.menu,
                 action)
             self.iface.removeToolBarIcon(action)
 
@@ -219,7 +219,7 @@ class LandCoverClassification:
 
     def _create_dock(self):
         """创建默认停靠在 QGIS 右侧的插件面板。"""
-        dock = _ProjectDockWidget(self.tr(u'地物分类'), self.iface.mainWindow())
+        dock = _ProjectDockWidget(self.tr(u'铁路工程地质智能遥感解译系统'), self.iface.mainWindow())
         dock.setObjectName("LandCoverClassificationDock")
         dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
         dock.setMinimumWidth(340)
@@ -230,6 +230,16 @@ class LandCoverClassification:
         )
 
         self.dlg = LandCoverClassificationDialog(self.iface, parent=dock)
+        # 固定内容区原字体，仅将原生标题栏放大一号、加粗并居中。
+        self.dlg.setFont(dock.font())
+        title_font = dock.font()
+        title_font.setBold(True)
+        if title_font.pointSizeF() > 0:
+            title_font.setPointSizeF(title_font.pointSizeF() + 1)
+        else:
+            title_font.setPixelSize(title_font.pixelSize() + 1)
+        dock.setFont(title_font)
+        dock.setStyleSheet("QDockWidget::title { text-align: center; }")
         self.dlg.setWindowFlags(Qt.Widget)
         self.dlg.setMinimumWidth(340)
         try:
