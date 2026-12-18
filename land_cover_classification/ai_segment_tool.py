@@ -23,6 +23,16 @@ from qgis.core import (
 from qgis.gui import QgsMapTool, QgsRubberBand
 
 
+def style_prompt_band(band, positive):
+    """用带对比描边的加号和叉号标记正负点，避免与底图或预览混色。"""
+    band.setIcon(QgsRubberBand.ICON_CROSS if positive else QgsRubberBand.ICON_X)
+    band.setIconSize(17)
+    band.setWidth(3)
+    band.setColor(QColor('#ffed00' if positive else '#e42336'))
+    band.setSecondaryStrokeColor(QColor('#161923' if positive else '#ffffff'))
+    band.setZValue(100)
+
+
 class AiSegmentMapTool(QgsMapTool):
     """采集正负点提示并维护 mask 预览的 map tool。"""
 
@@ -43,14 +53,10 @@ class AiSegmentMapTool(QgsMapTool):
         self._preview_band.setWidth(1)
 
         self._positive_band = QgsRubberBand(canvas, QgsWkbTypes.PointGeometry)
-        self._positive_band.setColor(QColor(0, 200, 0, 255))
-        self._positive_band.setIconSize(10)
-        self._positive_band.setIcon(QgsRubberBand.ICON_CIRCLE)
+        style_prompt_band(self._positive_band, True)
 
         self._negative_band = QgsRubberBand(canvas, QgsWkbTypes.PointGeometry)
-        self._negative_band.setColor(QColor(220, 20, 60, 255))
-        self._negative_band.setIconSize(10)
-        self._negative_band.setIcon(QgsRubberBand.ICON_CROSS)
+        style_prompt_band(self._negative_band, False)
 
     def deactivate(self):
         if self._disposed:

@@ -50,6 +50,9 @@ class _FakeLayer:
     def providerType(self):
         return "ogr"
 
+    def renderer(self):
+        return None
+
     def setDataSource(self, source, name, provider):
         del name, provider
         self._source = source
@@ -120,8 +123,8 @@ class _PublishHarness:
         layer.setCustomProperty(
             DRAFT_LAYER_MARKER, DRAFT_LAYER_MARKER_VALUE)
 
-    def _apply_vector_style(self, layer, draft):
-        del layer, draft
+    def _apply_vector_style(self, layer, draft, previous_style=None):
+        del layer, draft, previous_style
 
     def _place_layer_above_input(self, layer):
         del layer

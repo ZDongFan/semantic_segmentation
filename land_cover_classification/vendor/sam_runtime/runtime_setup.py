@@ -3,6 +3,8 @@
 """供两个创建入口复用的独立 venv 创建、安装与验证逻辑。"""
 
 import argparse
+import hashlib
+import tempfile
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import platform
 import queue
 import signal
 import threading
+import time
 import traceback
 from contextlib import contextmanager
 from urllib.parse import urlsplit, urlunsplit
@@ -23,8 +26,8 @@ DEFAULT_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
 CPU_INDEX = "https://download.pytorch.org/whl/cpu"
 CUDA_CANDIDATES = [((12, 8), "cu128"), ((12, 6), "cu126"),
                    ((12, 4), "cu124"), ((12, 1), "cu121"), ((11, 8), "cu118")]
-PACKAGES = ["sam2", "opencv-contrib-python", "numpy", "Pillow",
-            "segmentation-models-pytorch==0.4.*", "timm", "rasterio", "scipy", "PyYAML"]
+HERE = Path(__file__).resolve().parent
+HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TORCH_INFO = (
     "import json, torch, torchvision; "
     "print(json.dumps(dict(torch=torch.__version__, torchvision=torchvision.__version__, "
@@ -52,7 +55,8 @@ def clean_environment(environ):
         if part:
             parts.append(part)
     env["PATH"] = os.pathsep.join(parts)
-    env.update(PYTHONNOUSERSITE="1", PYTHONUTF8="1", PYTHONUNBUFFERED="1",
+    env.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
+               PYTHONNOUSERSITE="1", PYTHONUTF8="1", PYTHONUNBUFFERED="1",
                PYTHONIOENCODING="utf-8:backslashreplace")
     return env
 
@@ -118,9 +122,10 @@ def run(command, env, capture=False):
     """流式保留 stdout/stderr；静默安装期间也响应取消。"""
     check_cancelled()
     lines, pending = [], queue.Queue()
+    previous_bytes, previous_time = 0, time.monotonic()
     with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           encoding="utf-8", errors="replace",
-                          start_new_session=(os.name != "nt")) as process:
+                          creationflags=HIDDEN, start_new_session=(os.name != "nt")) as process:
         def read_output():
             for line in process.stdout:
                 pending.put(line)
@@ -135,14 +140,22 @@ def run(command, env, capture=False):
                     continue
                 if line is None:
                     break
-                lines.append(line)
-                if not capture:
+                progress = re.fullmatch(r"Progress (\d+) of (\d+)\s*", line)
+                if capture:
+                    lines.append(line)
+                elif progress:
+                    current, total = map(int, progress.groups())
+                    now = time.monotonic()
+                    rate = max(0, current - previous_bytes) / max(now - previous_time, 0.01)
+                    print(f"[download] {current} {total} {rate / 2**20:.1f}", flush=True)
+                    previous_bytes, previous_time = current, now
+                else:
                     print(redact(line), end="", flush=True)
             code = process.wait()
         except BaseException:
             if os.name == "nt":
                 subprocess.run(["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
             else:
                 # 整个进程组包含 pip 构建子进程，取消后不能继续写入环境。
                 os.killpg(process.pid, signal.SIGKILL)
@@ -165,6 +178,8 @@ def inside(path, parent):
 def probe(target, link):
     """检查固定独立解释器及创建 venv 必需的标准库。"""
     print("Python: {}\nVersion: {}".format(sys.executable, sys.version), flush=True)
+    if sys.maxsize <= 2**32:
+        raise RuntimeError("需要 64 位 Python 解释器")
     if sys.version_info[:3] != (3, 12, 12) or sys.prefix != sys.base_prefix:
         raise RuntimeError("Base interpreter must be standalone CPython 3.12.12.")
     if any(inside(sys.executable, path) for path in (target, link)):
@@ -229,7 +244,7 @@ def create_venv(target, link, env):
     if os.path.lexists(target):
         raise RuntimeError("Existing venv retained; validation only is allowed: {}".format(target))
     target.mkdir(parents=True)
-    print("[stage] Creating venv: {}".format(target), flush=True)
+    print("[stage] 正在创建独立环境： {}".format(target), flush=True)
     run([sys.executable, "-m", "venv", str(target)], env)
     check_venv(target)
     return venv_python(target)
@@ -243,12 +258,12 @@ def cuda_indexes(env):
         return env["SAM_TORCH_CUDA_INDEXES"].split()
     version = (99, 99)
     try:
-        output = subprocess.run(["nvidia-smi"], env=env, stdout=subprocess.PIPE,
+        output = subprocess.run(["nvidia-smi"], env=env, creationflags=HIDDEN, timeout=10, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, encoding="utf-8", errors="replace").stdout
         match = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", output)
         if match:
             version = tuple(map(int, match.groups()))
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return ["https://download.pytorch.org/whl/" + name
             for required, name in CUDA_CANDIDATES if version >= required]
@@ -274,7 +289,7 @@ def torch_packages(env):
 
 
 def install_torch(python, env):
-    """CUDA 候选逐个验证，全部失败才从独立 CPU 索引回退。"""
+    """保留 macOS 独立的官方 PyPI 安装路径。"""
     packages = torch_packages(env)
     isolated = torch_environment(env)
     if sys.platform == "darwin":
@@ -289,30 +304,7 @@ def install_torch(python, env):
         run([python, "-m", "pip", "--isolated", "install", "--only-binary=:all:"] +
             packages + ["--index-url", "https://pypi.org/simple"], isolated)
         return "cpu", torch_info(python, env)
-    has_nvidia = bool(shutil.which("nvidia-smi", path=env.get("PATH")))
-    if os.name != "nt":
-        has_nvidia = has_nvidia or Path("/proc/driver/nvidia").is_dir() or Path("/usr/local/cuda").is_dir()
-
-    def install(index):
-        run([python, "-m", "pip", "--isolated", "install", "--force-reinstall"] +
-            packages + ["--only-binary=:all:", "--index-url", index], isolated)
-        return torch_info(python, env)
-
-    if has_nvidia:
-        for number, index in enumerate(cuda_indexes(env), 1):
-            print("Trying CUDA PyTorch candidate {}".format(number), flush=True)
-            try:
-                info = install(index)
-                if info["cuda_runtime"] and info["cuda_available"]:
-                    run([python, "-c", "import torch; x=torch.ones(8,device='cuda'); assert (x+x).sum().item()==16; torch.cuda.synchronize()"], env)
-                    return "cuda", info
-            except (RuntimeError, ValueError) as exc:
-                print(str(exc), flush=True)
-        print("CUDA installation/verification failed. Falling back to CPU wheels.", flush=True)
-    info = install(env.get("SAM_TORCH_CPU_INDEX") or CPU_INDEX)
-    if info["cuda_runtime"]:
-        raise RuntimeError("CPU index did not provide a CPU PyTorch build.")
-    return "cpu", info
+    raise RuntimeError("Windows/Linux 必须使用已锁定的安装清单")
 
 
 def verify_torch(before, after, mode):
@@ -323,7 +315,169 @@ def verify_torch(before, after, mode):
         raise RuntimeError("Expected CUDA PyTorch, but CUDA is unavailable after dependency installation.")
 
 
+def manifest():
+    return json.loads((HERE / "runtime_manifest.json").read_text("utf8"))
+
+
+def platform_key(system, machine, bits, libc=""):
+    if bits != 64 or machine.lower() not in ("amd64", "x86_64") or system not in ("Windows", "Linux"):
+        raise RuntimeError(f"当前平台 {system} {machine} {bits} 位不支持此安装清单")
+    if system == "Linux" and (not re.fullmatch(r"\d+\.\d+", libc) or tuple(map(int, libc.split("."))) < (2, 35)):
+        raise RuntimeError("Linux 候选环境要求 glibc 2.35 或更新版本")
+    return system.lower() + "-x86_64"
+
+
+def local_platform():
+    libc, version = platform.libc_ver()
+    return platform_key(platform.system(), platform.machine(), 64 if sys.maxsize > 2**32 else 32,
+                        version if libc == "glibc" else "")
+
+
+def checksum(path):
+    if path.is_symlink() or not path.is_file() or getattr(path.stat(), "st_file_attributes", 0) & 1024:
+        raise ValueError(f"拒绝异常文件 {path}")
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(2**20):
+            check_cancelled()
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def locked_rows(info):
+    path = HERE / info["file"]
+    if checksum(path) != info["sha256"]:
+        raise ValueError(f"依赖锁校验失败 {path}")
+    rows = path.read_text("utf8").splitlines()
+    if not rows or not all(re.fullmatch(r"[\w-]+==[\w.+-]+ --hash=sha256:[a-f0-9]{64}", r) for r in rows):
+        raise ValueError(f"无效依赖锁 {path}")
+    return rows
+
+
+def check_cache(folder, rows):
+    """下载前拒绝损坏缓存，下载后逐项确认所有文件的内容。"""
+    remaining = {row.rsplit(":", 1)[1]: row for row in rows}
+    for path in folder.iterdir():
+        if path.suffix != ".whl" or not remaining.pop(checksum(path), None):
+            raise ValueError(f"缓存文件与锁不符，已停止并保留 {path}")
+    return list(remaining.values())
+
+
+def locked_pip(python, env, rows, args):
+    if not rows:
+        return
+    with tempfile.TemporaryDirectory() as temp:
+        pins = Path(temp) / "locked.txt"
+        pins.write_text("\n".join(rows) + "\n", encoding="utf8")
+        run([python, "-m", "pip", "--isolated", "--disable-pip-version-check"] + args +
+            ["--only-binary=:all:", "--no-deps", "--require-hashes", "-r", str(pins)], torch_environment(env))
+
+
+def prepare_wheels(python, env, key, group, index=None):
+    data = manifest()
+    info = data["platforms"][key]["locks"][group]
+    rows = locked_rows(info)
+    local = set()
+    if group == "common":
+        for filename, asset in data["wheels"].items():
+            if checksum(HERE / "wheels" / filename) != asset["sha256"]:
+                raise ValueError(f"预置 wheel 损坏 {filename}")
+            local.add(asset["sha256"])
+    remote = [r for r in rows if r.rsplit(":", 1)[1] not in local]
+    folder = HERE
+    for part in ("downloads", key, group + "-" + info["sha256"][:16]):
+        folder = folder / part
+        folder.mkdir(exist_ok=True)
+        if folder.is_symlink() or getattr(folder.stat(), "st_file_attributes", 0) & 1024:
+            raise ValueError(f"拒绝链接缓存目录 {folder}")
+    missing = check_cache(folder, remote)
+    for torch_only, source in [(False, env["PIP_INDEX_URL"]), (True, index)]:
+        needed = [r for r in missing if r.startswith(("torch==", "torchvision==")) == torch_only]
+        if not needed:
+            continue
+        if not source or urlsplit(source).scheme != "https":
+            raise ValueError("依赖索引必须使用 HTTPS")
+        print(f"[stage] 下载并校验 {group} 依赖，共 {len(needed)} 项", flush=True)
+        locked_pip(python, env, needed, ["download", "--progress-bar", "raw", "--retries", "3", "--dest", str(folder),
+                                        "--index-url", source])
+    if missing and check_cache(folder, remote):
+        raise RuntimeError("依赖下载不完整")
+    return rows, folder
+
+
+def candidates(env, nvidia, locks):
+    """仅尝试清单中有锁的 CUDA 组合，保留自定义镜像优先级。"""
+    requested = env.get("SAM_TORCH_CUDA_INDEX") or env.get("SAM_TORCH_CUDA_INDEXES")
+    if nvidia:
+        for index in cuda_indexes(env):
+            mode = urlsplit(index).path.rstrip("/").split("/")[-1]
+            if mode in ("cu126", "cu128") and mode in locks:
+                yield mode, index
+            elif requested:
+                raise ValueError("自定义 CUDA 索引路径应以已锁定的 cu128 或 cu126 结尾")
+    yield "cpu", env.get("SAM_TORCH_CPU_INDEX") or CPU_INDEX
+
+
+def compatible_packages(requested, info):
+    pins = [r.split()[0] for r in locked_rows(info) if r.startswith(("torch==", "torchvision=="))]
+    return all(any(item in (p, p.split("+")[0], p.split("==")[0]) for p in pins) for item in requested)
+
+
 def install_dependencies(python, target, env):
+    """仅全新环境执行。离线安装禁止解析额外依赖，失败的 GPU 候选可回退。"""
+    if sys.platform == "darwin":
+        return install_mac_dependencies(python, target, env)
+    key = local_platform()
+    env, source = general_environment(env)
+    locks = manifest()["platforms"][key]["locks"]
+    nvidia = bool(shutil.which("nvidia-smi", path=env.get("PATH")) or Path("/proc/driver/nvidia").is_dir())
+    options = list(candidates(env, nvidia, locks))
+    requested = torch_packages(env)
+    options = [(group, url) for group, url in options if compatible_packages(requested, locks[group])]
+    if not options:
+        raise ValueError("SAM_TORCH_PACKAGES 与当前平台候选锁版本冲突")
+    total = locks["common"]["download_bytes"] + locks[options[0][0]]["download_bytes"]
+    if shutil.disk_usage(target).free < max(2**31, total * 3):
+        raise ValueError("运行环境磁盘空间不足，请预留约 {:.1f} GiB".format(total * 3 / 2**30))
+    common, folder = prepare_wheels(python, env, key, "common")
+    print("[stage] 离线安装构建工具与影像、地理空间依赖", flush=True)
+    later = ("sam2==", "transformers==", "segmentation-models-pytorch==", "timm==")
+    args = ["install", "--no-index", "--find-links", str(folder), "--find-links", str(HERE / "wheels")]
+    locked_pip(python, env, [r for r in common if not r.startswith(later)], args)
+    for group, index in options:
+        mode = "cpu" if group == "cpu" else "cuda"
+        try:
+            rows, cache = prepare_wheels(python, env, key, group, index)
+            print(f"[stage] 安装并验证 PyTorch {group}", flush=True)
+            locked_pip(python, env, rows, ["install", "--no-index", "--find-links", str(cache)])
+            before = torch_info(python, env)
+            if mode == "cuda":
+                verify_torch(before, before, mode)
+                run([python, "-c", "import torch,torchvision; x=torch.ones(8,device='cuda'); "
+                     "assert (x+x).sum().item()==16; "
+                     "assert torchvision.ops.nms(x[:4].view(1,4),x[:1],0.5).numel()==1; torch.cuda.synchronize()"], env)
+            elif before["cuda_runtime"]:
+                raise RuntimeError("CPU 构建异常")
+            break
+        except (RuntimeError, json.JSONDecodeError) as exc:
+            if mode == "cpu":
+                raise
+            print(f"{group} 验证失败，尝试下一候选或 CPU。{exc}", flush=True)
+    else:
+        raise RuntimeError("所有指定 CUDA 构建均不可用，版本限制排除了 CPU 构建。")
+    print("[stage] 离线安装主模型、SAM2 和 SAM3 组件", flush=True)
+    locked_pip(python, env, [r for r in common if r.startswith(later)], args)
+    if (mode == "cuda" and env.get("SAM2_BUILD_CUDA") == "1" and shutil.which("nvcc") and
+            (shutil.which("cl" if os.name == "nt" else "gcc") or shutil.which("clang"))):
+        asset = manifest()["wheels"]["sam2-1.1.0-py3-none-any.whl"]
+        run([python, "-m", "pip", "install", "--no-deps", "--no-build-isolation", "--no-cache-dir",
+             "--force-reinstall", asset["source"] + "#sha256=" + asset["source_sha256"]], torch_environment(env))
+    verify_torch(before, torch_info(python, env), mode)
+    run([python, "-m", "pip", "check"], env)
+    return source, mode
+
+
+def install_mac_dependencies(python, target, env):
     """先装专用 wheel，再用精确约束安装通用包，冲突时让 pip 明确失败。"""
     env, source = general_environment(env)
     print("General dependencies: " + source, flush=True)
@@ -342,16 +496,14 @@ def install_dependencies(python, target, env):
     mode, before = install_torch(python, env)
     constraints = target / "torch-constraints.txt"
     constraints.write_text("torch=={}\ntorchvision=={}\n".format(before["torch"], before["torchvision"]), encoding="utf-8")
-    compiler = "cl" if os.name == "nt" else "gcc"
-    toolchain = shutil.which("nvcc", path=env.get("PATH")) and (
-        shutil.which(compiler, path=env.get("PATH")) or
-        (os.name != "nt" and shutil.which("clang", path=env.get("PATH"))))
-    env["SAM2_BUILD_CUDA"] = "1" if sys.platform != "darwin" and toolchain and env.get("SAM2_BUILD_CUDA") != "0" else "0"
+    env["SAM2_BUILD_CUDA"] = "0"
     print("SAM2_BUILD_CUDA=" + env["SAM2_BUILD_CUDA"], flush=True)
     # 复用已安装的构建工具与专用 PyTorch，避免隔离构建从通用源另装 torch。
     env["PIP_CONSTRAINT"] = str(constraints)
     print("[stage] Installing shared dependencies with exact Torch constraints", flush=True)
-    general(["--no-build-isolation", "--constraint", str(constraints)] + PACKAGES)
+    packages = [p for p in (HERE / "requirements-sam.txt").read_text().splitlines()
+                if not p.startswith(("torch", "pip", "setuptools", "wheel"))]
+    general(["--no-build-isolation", "--constraint", str(constraints)] + packages)
     verify_torch(before, torch_info(python, env), mode)
     run([python, "-c", "import torch, torchvision, sam2, cv2, numpy, PIL, rasterio, scipy, yaml, timm, segmentation_models_pytorch; print('plugin runtime ok')"], env)
     run([python, "-m", "pip", "check"], env)
@@ -368,7 +520,7 @@ def publish_link(target, link):
         env["LCC_LINK"], env["LCC_TARGET"] = str(link), str(target)
         powershell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
         result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command",
-                                 "New-Item -ItemType Junction -Path $env:LCC_LINK -Target $env:LCC_TARGET -ErrorAction Stop | Out-Null"], env=env)
+                                 "New-Item -ItemType Junction -Path $env:LCC_LINK -Target $env:LCC_TARGET -ErrorAction Stop | Out-Null"], env=env, creationflags=HIDDEN)
         if result.returncode:
             print('Manual junction command: mklink /J "{}" "{}"'.format(link, target))
             raise RuntimeError("Failed to create runtime junction; physical venv retained.")
@@ -376,10 +528,34 @@ def publish_link(target, link):
         link.symlink_to(target, target_is_directory=True)
 
 
+def check_versions(torch_version):
+    """逐项对照安装结果，旧环境只读诊断，不就地更新。"""
+    from importlib import metadata
+    locks = manifest()["platforms"][local_platform()]["locks"]
+    group = torch_version.partition("+")[2]
+    if group not in ("cpu", "cu126", "cu128"):
+        raise RuntimeError(f"旧环境或未锁定的 Torch 构建 {torch_version}")
+    errors = []
+    for row in locked_rows(locks["common"]) + locked_rows(locks[group]):
+        name, expected = row.split()[0].split("==")
+        try:
+            actual = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            actual = "缺失"
+        if actual != expected:
+            errors.append(f"{name} 需要 {expected}，当前 {actual}")
+    if errors:
+        raise RuntimeError("依赖与候选锁不符，原环境保留。\n" + "\n".join(errors))
+
+
 def functional_check(mode):
     """按 worker 的独立启动条件测试原生能力；不要求或下载模型。"""
     import ssl
     import sqlite3
+    os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
+    sys.path.insert(0, str(HERE.parents[1]))
+    import sam3_deps_check
+    sam3_deps_check.check_assets()
     import numpy as np
     import torch
     import torchvision
@@ -389,6 +565,8 @@ def functional_check(mode):
     import yaml
     import timm
     import segmentation_models_pytorch
+    if sys.platform != "darwin":
+        check_versions(torch.__version__)
     from sam2.build_sam import build_sam2
     from rasterio.io import MemoryFile
     from rasterio.transform import from_origin
@@ -406,6 +584,9 @@ def functional_check(mode):
     model = build_sam2("configs/sam2.1/sam2.1_hiera_t.yaml", ckpt_path=None, device="cpu")
     assert model is not None
     del model
+    sam3_deps_check.check_api()
+    sam3_deps_check.check_geo()
+    print("SAM3 API、CLIP 离线分词、Shapely、Pyproj 和 GeoPackage 读写通过")
     with MemoryFile() as memory:
         with memory.open(driver="GTiff", width=4, height=4, count=1, dtype="float32",
                          crs="EPSG:4326", transform=from_origin(100, 30, 0.01, 0.01)) as ds:
@@ -416,6 +597,7 @@ def functional_check(mode):
     assert abs(x[0] - 11131949.079) < 1 and abs(y[0] - 3503549.844) < 1
     if mode == "cuda" or (mode == "auto" and torch.cuda.is_available()):
         assert (torch.ones(8, device="cuda") * 2).sum().item() == 16
+        assert torchvision.ops.nms(boxes.cuda(), torch.tensor([0.9, 0.8], device="cuda"), 0.5).tolist() == [0]
         torch.cuda.synchronize()
         print("CUDA tensor operation: OK")
     print("SQLite, SSL, NumPy, Torch CPU, torchvision NMS, SAM2 build, Rasterio IO/CRS: OK")
@@ -423,7 +605,7 @@ def functional_check(mode):
 
 def verify_environment(target, env, mode="auto"):
     """已有环境只执行完整验证；不修改包、不下载模型。"""
-    print("[stage] Verifying environment: {}".format(target), flush=True)
+    print("[stage] 正在验证运行环境： {}".format(target), flush=True)
     check_venv(target)
     python = venv_python(target)
     run([python, str(Path(__file__).resolve()), "--functional-check", "--mode", mode], env)
@@ -458,6 +640,8 @@ def main():
         validate_target(target, link)
         with installation_lock(target):
             if os.path.lexists(target):
+                if (target / ".installing").exists():
+                    raise RuntimeError("已有未完成环境，目录已保留，请人工检查。")
                 verify_environment(target, env, args.mode)
             elif args.verify_only:
                 raise RuntimeError("Missing venv: {}".format(target))
@@ -465,8 +649,15 @@ def main():
                 check_cancelled()
                 probe(target, link)
                 python = create_venv(target, link, env)
+                marker = target / ".installing"
+                marker.touch(exist_ok=False)
                 source, mode = install_dependencies(python, target, env)
                 verify_environment(target, env, mode)
+                check_cancelled()
+                state = dict(version=manifest()["version"], mode=mode, source=source)
+                (target / "runtime-state.json").write_text(json.dumps(state), encoding="utf8")
+                marker.unlink()
+                print("[stage] 已验证计算模式 " + mode.upper(), flush=True)
             check_cancelled()
             publish_link(target, link)
         print("[stage] Complete: {}. Models are provided externally.".format(link), flush=True)

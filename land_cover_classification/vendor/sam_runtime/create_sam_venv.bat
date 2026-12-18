@@ -187,6 +187,7 @@ function Assert-SafeArchive([string]$archive, [string]$tar) {
 # 安装主体与下载函数分隔，测试只加载上面的生产函数。
 # INSTALL_MAIN_BEGIN
 try {
+    if (-not $env:LOCALAPPDATA) { throw '缺少 LOCALAPPDATA，无法创建独立环境。' }
     $root = Join-Path $env:LOCALAPPDATA 'LCCRuntime'
     [IO.Directory]::CreateDirectory((Join-Path $root 'logs')) | Out-Null
     $script:logPath = Join-Path $root ('logs\install-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + $PID + '.log')
@@ -195,7 +196,7 @@ try {
     Write-Log "Log: $script:logPath"
     # 系统架构来自操作系统注册表，不以当前 PowerShell 的位数推断。
     $arch = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
-    Write-Log "[stage] Platform: Windows / $arch"
+    Write-Log "[stage] Platform: Windows / $arch / PowerShell $([IntPtr]::Size * 8) bit"
     Resolve-WindowsPlatform $arch ([Environment]::Is64BitOperatingSystem) | Out-Null
     if ($env:SAM_PYTHON) { Write-Log 'SAM_PYTHON is no longer used. This installer downloads standalone CPython 3.12.12.' }
     if ($env:SAM_RECREATE) { Write-Log 'SAM_RECREATE is no longer supported. Existing environments are checked only.' }
@@ -241,12 +242,13 @@ try {
         $ErrorActionPreference = 'Stop'
     } else {
         if (Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue) { throw "Fixed entry already exists: $link" }
+        $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($root))
+        if ($drive.AvailableFreeSpace -lt 2GB) { throw '独立环境所在磁盘可用空间不足 2 GiB。' }
         $sha = '2d670beb3b930d30e3a13cc909923a001dbdfcb5537692d5da40b6b41643ce1c'
         if (-not (Get-Item -LiteralPath $base -Force -ErrorAction SilentlyContinue)) {
             if (-not (Test-Path -LiteralPath $tar)) { throw "Required system tool missing: $tar" }
             $asset = 'cpython-3.12.12+20251014-x86_64-pc-windows-msvc-install_only.tar.gz'
             $url = 'https://github.com/astral-sh/python-build-standalone/releases/download/20251014/' + $asset.Replace('+', '%2B')
-            $sha = '2d670beb3b930d30e3a13cc909923a001dbdfcb5537692d5da40b6b41643ce1c'
             $cacheDir = Join-Path $root 'downloads'
             $cache = Join-Path $cacheDir ($sha + '.tar.gz')
             $archive = Select-CPythonArchive -packages (Join-Path $env:LCC_SETUP_DIR 'cpython_packages') -asset $asset -sha $sha -cache $cache -url $url -curl $curl

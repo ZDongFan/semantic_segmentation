@@ -1,5 +1,9 @@
 # 模型目录结构
 
+三个模型目录只跟踪 .gitkeep。主推理使用独立 bundle。SAM2.1 Base+ 使用 `models/sam2/sam2.1_hiera_base_plus.pt`，SAM3 只加载 `models/sam3/sam3.pt`。目录相对于插件根目录。若发现旧位置的 SAM3 权重，先校验再手动复制，新旧文件冲突时保留两份。各功能独立检查，缺少权重不会触发下载。
+
+SAM3 的 `sam3_keys.json` 和 `vendor/sam_runtime/assets/clip.gz` 是按 SHA-256 校验的发布资源。参数映射、内存映射加载和严格形状检查见 [SAM3 说明](sam3_trial.md)。
+
 插件会扫描指定的模型根目录，把每个一级子目录识别为一个 PyTorch 语义分割 bundle。
 默认模型根目录为：
 

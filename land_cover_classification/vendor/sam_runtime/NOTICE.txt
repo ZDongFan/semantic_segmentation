@@ -1,11 +1,18 @@
-SAM AI 编辑功能的第三方组件许可证
+# 第三方组件及许可说明
 
-本目录用于存放 SAM AI 编辑功能直接或间接使用的第三方组件的许可证副本,
-请在打包发布前确保以下文件存在:
+本候选包不提供任何模型权重。使用者应自行取得模型、训练代码和影像的相应授权。实际版本、原始文件地址及 SHA-256 见同目录 runtime_manifest.json 和 locks。用户安装时下载的依赖按各自发行包的 LICENSE、NOTICE 和 metadata 适用。
 
-- PyTorch (BSD-3-Clause)               见 LICENSE_THIRD_PARTY/LICENSE-PyTorch
-- numpy (BSD-3-Clause)                 见 LICENSE_THIRD_PARTY/LICENSE-numpy
-- opencv-contrib-python (Apache-2.0)   见 LICENSE_THIRD_PARTY/LICENSE-opencv
+## 随包资源
+
+- Windows CPython 独立归档来自 [python-build-standalone](https://github.com/astral-sh/python-build-standalone/releases/tag/20251014)，保留原始归档。Python 及归档内组件的许可见其随附许可证。
+- assets/clip.gz 源自 [OpenAI CLIP BPE](https://github.com/openai/CLIP/blob/main/clip/bpe_simple_vocab_16e6.txt.gz)，MIT 许可文本见 licenses/CLIP.txt。
+- sam3_keys.json 由 [Transformers SAM3 转换规则](https://github.com/huggingface/transformers/tree/v5.5.0/src/transformers/models/sam3_video) 适配生成，保留图像分支和必要的键名转换。版权归 Meta AI 和 Hugging Face 团队，Apache-2.0，许可文本见插件根目录 LICENSE。
+- [SAM2 1.1.0](https://pypi.org/project/sam2/1.1.0/) 使用 PyPI 源码包构建，关闭可选 CUDA 扩展。Apache-2.0 及 cctorch 许可见 wheel 的 dist-info/licenses。iopath 许可也在其 wheel 内。
+- [ANTLR 4.9.3](https://github.com/antlr/antlr4/tree/4.9.3) 和 [pretrainedmodels](https://github.com/Cadene/pretrained-models.pytorch) 的 BSD 许可见 licenses/ANTLR.txt、licenses/PretrainedModels.txt。[EfficientNet-PyTorch](https://github.com/lukemelas/EfficientNet-PyTorch) 的 Apache-2.0 许可见 licenses/EfficientNet.txt。五个预制 wheel 都是 py3-none-any。
+
+## 安装时取得的组件
+
+包括 [PyTorch 与 torchvision](https://pytorch.org/get-started/previous-versions/)、SAM3 所需的 Transformers、Tokenizers、Hugging Face Hub、Safetensors，以及 NumPy、SciPy、OpenCV headless、Rasterio、Shapely、Pyproj、Pyogrio 等。CUDA 构建还涉及 NVIDIA 组件。完整依赖及版本按平台、计算模式查看 locks，第三方许可随安装的相应发行包保留。
 
 本插件本体许可证保持仓库原有声明,未复制 TerraLab 代码、图标或文案。
 TerraLab 的交互模式仅作为参考,所有实现均为独立编写。

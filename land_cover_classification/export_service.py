@@ -26,8 +26,6 @@ from .draft_session import (
     FIELD_CLASS_ID,
     FIELD_CLASS_NAME,
     FIELD_SOURCE_ID,
-    LANDSLIDE_CLASS_ID,
-    LANDSLIDE_CLASS_NAME,
     layer_uri,
 )
 from .pytorch_inference_core import GEOTIFF_CREATION_OPTIONS
@@ -97,7 +95,7 @@ class ExportService:
                 output.setGeometry(geometry.convertToType(
                     QgsWkbTypes.PolygonGeometry, True))
                 output.setAttributes([
-                    LANDSLIDE_CLASS_ID, LANDSLIDE_CLASS_NAME, source_id,
+                    feature[FIELD_CLASS_ID], feature[FIELD_CLASS_NAME], source_id,
                     *attributes(output.geometry()).values(),
                 ])
                 if not writer.addFeature(output):
@@ -127,7 +125,9 @@ class ExportService:
                         continue
                     output = QgsFeature(fields)
                     output.setGeometry(line)
-                    output.setAttribute("Layer", LANDSLIDE_CLASS_NAME)
+                    name = str(feature[FIELD_CLASS_NAME])
+                    output.setAttribute("Layer", "".join(
+                        "_" if ch in '<>\\/":;?*|=`,' else ch for ch in name)[:80])
                     if not writer.addFeature(output):
                         raise IOError("写入 DXF 要素失败。")
                     count += 1
@@ -178,7 +178,7 @@ class ExportService:
         parts = os.path.join(workdir, "export_parts.gpkg")
         processing.run("native:dissolve", {
             "INPUT": layer_uri(session.generation_path),
-            "FIELD": [],
+            "FIELD": [FIELD_CLASS_ID, FIELD_CLASS_NAME],
             "SEPARATE_DISJOINT": False,
             "OUTPUT": dissolved,
         })

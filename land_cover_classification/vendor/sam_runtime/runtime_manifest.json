@@ -1,0 +1,109 @@
+{
+  "version": "1.0.0-rc1",
+  "plugin": "1.0.0-rc1",
+  "python": "3.12.12",
+  "abi": "cp312",
+  "build": "20251014",
+  "platforms": {
+    "windows-x86_64": {
+      "archive": "cpython-3.12.12+20251014-x86_64-pc-windows-msvc-install_only.tar.gz",
+      "sha256": "2d670beb3b930d30e3a13cc909923a001dbdfcb5537692d5da40b6b41643ce1c",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20251014/cpython-3.12.12%2B20251014-x86_64-pc-windows-msvc-install_only.tar.gz",
+      "locks": {
+        "common": {
+          "file": "locks/windows-x86_64/common.txt",
+          "sha256": "13d326ca20ae5d9ab2ff15a1288516380bc1bf13f6dfcc976824f03e87bc9b1c",
+          "download_bytes": 219370508,
+          "size_known": true
+        },
+        "cpu": {
+          "file": "locks/windows-x86_64/cpu.txt",
+          "sha256": "df878c30adc8115b4ffb6390526be3d09a47d88065958a56f150592bcc193b14",
+          "download_bytes": 118724464,
+          "size_known": true
+        },
+        "cu126": {
+          "file": "locks/windows-x86_64/cu126.txt",
+          "sha256": "f562e596cbae22d35643313b8669374bb51f829aba24f565ccae9504854c12c7",
+          "download_bytes": 2605199739,
+          "size_known": true
+        },
+        "cu128": {
+          "file": "locks/windows-x86_64/cu128.txt",
+          "sha256": "bf4a097f04361dc68edf732996fc1fde26bf0b6704849f6c53a61d07500f2a60",
+          "download_bytes": 2762774229,
+          "size_known": true
+        }
+      }
+    },
+    "linux-x86_64": {
+      "archive": "cpython-3.12.12+20251014-x86_64-unknown-linux-gnu-install_only.tar.gz",
+      "sha256": "1ab2b6594d1c3d76cbebea09d6bc3e6ba68d8eb3b6322080375c4cc3dd188f34",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20251014/cpython-3.12.12%2B20251014-x86_64-unknown-linux-gnu-install_only.tar.gz",
+      "locks": {
+        "common": {
+          "file": "locks/linux-x86_64/common.txt",
+          "sha256": "d699026b764ae9359c6618529b43a0a3666bf5959335b4edc79f2d583c52d254",
+          "download_bytes": 259438406,
+          "size_known": true
+        },
+        "cpu": {
+          "file": "locks/linux-x86_64/cpu.txt",
+          "sha256": "8e98219228aa10136600731ca28ea62cc4cb5e10eb2493fab920917ad2e5d5af",
+          "download_bytes": 192229117,
+          "size_known": true
+        },
+        "cu126": {
+          "file": "locks/linux-x86_64/cu126.txt",
+          "sha256": "2318f486fc2feab144ea6e56c37daddd3cb9049b629968e9482b4aaca1011629",
+          "download_bytes": 3540940203,
+          "size_known": true
+        },
+        "cu128": {
+          "file": "locks/linux-x86_64/cu128.txt",
+          "sha256": "13d4bdc71b5878a7529e02c1643168924869ebd5172fa6a6280c68fe575dfd71",
+          "download_bytes": 3950362820,
+          "size_known": true
+        }
+      },
+      "glibc": "2.35"
+    }
+  },
+  "assets": {
+    "sam3_keys.json": {
+      "source": "https://github.com/huggingface/transformers/tree/v5.5.0/src/transformers/models/sam3_video",
+      "sha256": "a739d3a7b9b45c00c8e145d113230420ff409bd366c0a96e68595b595844210c"
+    },
+    "vendor/sam_runtime/assets/clip.gz": {
+      "source": "https://github.com/openai/CLIP/blob/main/clip/bpe_simple_vocab_16e6.txt.gz",
+      "sha256": "924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a"
+    }
+  },
+  "wheels": {
+    "antlr4_python3_runtime-4.9.3-py3-none-any.whl": {
+      "source": "https://files.pythonhosted.org/packages/3e/38/7859ff46355f76f8d19459005ca000b6e7012f2f1ca597746cbcd1fbfe5e/antlr4-python3-runtime-4.9.3.tar.gz",
+      "source_sha256": "f224469b4168294902bb1efa80a8bf7855f24c99aef99cbefc1bcd3cce77881b",
+      "sha256": "1e6a5f28f31caaf6741ad320ac85ac42735857447cf18d3cc21714f9042a69d6"
+    },
+    "efficientnet_pytorch-0.7.1-py3-none-any.whl": {
+      "source": "https://files.pythonhosted.org/packages/2e/a0/dd40b50aebf0028054b6b35062948da01123d7be38d08b6b1e5435df6363/efficientnet_pytorch-0.7.1.tar.gz",
+      "source_sha256": "00b9b261effce59d2d47aae2ad238c29a2a65175470f41ada7ecac439b7c1ee1",
+      "sha256": "6cc4128dc493eb2ac17cb49b88aee17c4ae0a0f48f8c5f7b0f553cd32e62356b"
+    },
+    "iopath-0.1.10-py3-none-any.whl": {
+      "source": "https://files.pythonhosted.org/packages/72/73/b3d451dfc523756cf177d3ebb0af76dc7751b341c60e2a21871be400ae29/iopath-0.1.10.tar.gz",
+      "source_sha256": "3311c16a4d9137223e20f141655759933e1eda24f8bff166af834af3c645ef01",
+      "sha256": "b254c8704e16cc98300ba2fd8af831cbd777b308ee1e4e1e99c379b90fa365f1"
+    },
+    "pretrainedmodels-0.7.4-py3-none-any.whl": {
+      "source": "https://files.pythonhosted.org/packages/84/0e/be6a0e58447ac16c938799d49bfb5fb7a80ac35e137547fc6cee2c08c4cf/pretrainedmodels-0.7.4.tar.gz",
+      "source_sha256": "7e77ead4619a3e11ab3c41982c8ad5b86edffe37c87fd2a37ec3c2cc6470b98a",
+      "sha256": "055af5f09a168fa7da32c892bcea40bbbfd4e75c374ea91266bccfcee4874099"
+    },
+    "sam2-1.1.0-py3-none-any.whl": {
+      "source": "https://files.pythonhosted.org/packages/ce/11/d07fc96688f731a85de6d5260e98b709051eded2b7b5667ae292530bcf90/sam2-1.1.0.tar.gz",
+      "source_sha256": "7e0ea252d43c10d853e3acfce0b5770ac683c30481bd6de311300e9d44f45b74",
+      "sha256": "84ba4ef27483be85a49ed56b748fd012ece233a50d97d305ce472e6fccc6f257"
+    }
+  }
+}

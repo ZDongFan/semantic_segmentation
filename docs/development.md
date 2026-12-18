@@ -19,6 +19,10 @@
 | 本地恢复 | [recovery.py](../land_cover_classification/recovery.py)：身份记录、候选校验、恢复前备份和 generation 切换 |
 | 本地存储 | [local_project.py](../land_cover_classification/local_project.py)：SQLite 元数据、不可变快照及已登记引用 |
 
+## 候选版本维护
+
+`scripts/build_runtime_locks.py` 为 Windows/Linux 分别解析依赖，`scripts/build_release.py` 与 `scripts/verify_release.py` 负责白名单构建和校验。具体复验命令见 [release.md](release.md)。SAM3 子进程只使用统一环境及 `models/sam3/sam3.pt`，用 `sam3_deps_check.py --json` 分项诊断。离线资源和预制 wheel 的哈希记录在 runtime_manifest.json。
+
 ## 安装调用关系
 
 ```mermaid
@@ -72,11 +76,11 @@ codegraph.cmd query cuda_indexes -p .
 - 安装器：用隔离测试覆盖固定资产校验、归档边界、日志脱敏、取消、安装锁、已有目录保留、Torch 精确约束与 CUDA 回退；测试不得触发真实环境删除或重装。
 - 运行环境：用统一 venv Python 执行 `runtime_setup.py --functional-check`，并分别执行 `pytorch_deps_check.py --json` 和 `sam_deps_check.py --backend sam2`。无权重环境验收与外部模型验收分开记录。
 - QGIS 集成：手动验证引导、日志、取消、重复打开、安装成功后不自动推理，再验证 runner 与 SAM worker。
-- 结果报告：区分本次运行结果、提交附带历史记录和模拟测试；Linux/macOS、CUDA 实机、整机断网重启 QGIS 等未实测项不能由 Windows CPU 或 mock 测试代替。
+- 结果报告：区分本次运行结果、提交附带历史记录和模拟测试；其他目标平台和整机断网重启 QGIS 等未实测项不能由 Windows CPU 或 mock 测试代替。
 
 ## 本地项目开发入口
 
-`local_project.py` 是仅依赖标准库的存储边界；`project_panel.py` 持有 Qt 项目锁并接入 QGIS 工作流；`recovery.py` 校验快照并恢复 generation；`history_dialogs.py` 提供本地影像管理及恢复窗口。`result_attributes.py` 继续提供 17 个标准成果字段。项目格式和故障边界见 [local_project.md](local_project.md)。
+`local_project.py` 是仅依赖标准库的存储边界；`project_panel.py` 持有 Qt 项目锁并接入 QGIS 工作流；`recovery.py` 校验快照并恢复 generation；`history_dialogs.py` 提供本地影像管理及恢复窗口。`result_attributes.py` 继续提供 17 个标准成果字段。项目格式和故障边界见 [local_project.py](../land_cover_classification/local_project.py) 和 [工作区说明](ui_workspaces.md)。
 
 在仓库根目录用 QGIS Python 执行：
 

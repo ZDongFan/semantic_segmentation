@@ -4,7 +4,7 @@ import uuid
 
 from qgis.core import QgsVectorLayer, QgsRasterLayer, QgsWkbTypes
 
-from .draft_session import layer_uri
+from .draft_session import DraftClasses, LANDSLIDE_CLASS_ID, layer_uri
 from .local_project import snapshot_gpkg
 
 
@@ -16,6 +16,7 @@ def validate_source(panel, source, image=None):
     if not reference.isValid() or layer.crs() != reference.crs() or not layer.crs().isValid():
         raise ValueError('恢复草稿与当前影像的 CRS 不一致。')
     ids = set()
+    classes = DraftClasses()
     bounds = reference.extent()
     bounds.grow(max(bounds.width(), bounds.height()) * 1e-8)
     count = 0
@@ -24,8 +25,9 @@ def validate_source(panel, source, image=None):
         geometry = feature.geometry()
         if identifier in ids or feature['origin'] not in ('user', 'inference'):
             raise ValueError('草稿要素编号重复或来源不合法。')
-        if feature['class_id'] != 1 or feature['class_name'] != 'landslide':
-            raise ValueError('草稿类别不符合滑坡契约。')
+        classes.register(feature['class_id'], feature['class_name'])
+        if feature['origin'] == 'inference' and feature['class_id'] != LANDSLIDE_CLASS_ID:
+            raise ValueError('主模型推理要素必须是滑坡。')
         if (geometry.isEmpty() or QgsWkbTypes.geometryType(geometry.wkbType()) != QgsWkbTypes.PolygonGeometry
                 or not geometry.isGeosValid() or not bounds.contains(geometry.boundingBox())):
             raise ValueError('草稿包含无效或超出影像范围的几何。')

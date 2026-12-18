@@ -69,8 +69,8 @@ class ProjectPanel(QtWidgets.QWidget):
         form.addRow('项目影像', row)
         layout.addLayout(form)
         for title, fn in [('新建项目', self.create_project),
-                          ('保存当前草稿', self.save), ('预览当前滑坡列表', self.preview),
-                          ('查看单个滑坡属性', self.inspect_feature),
+                          ('保存当前草稿', self.save), ('预览草稿对象列表', self.preview),
+                          ('查看单个对象属性', self.inspect_feature),
                           ('恢复管理', self.recovery), ('上传成果', self.upload_results)]:
             button = QtWidgets.QPushButton(title)
             button.clicked.connect(lambda checked=False, action=fn: self.invoke(action))
@@ -526,7 +526,7 @@ class ProjectPanel(QtWidgets.QWidget):
             self.exit_notice('自动恢复登记失败：{}；保留文件 {}'.format(exc, session.generation_path))
 
     def inspect_feature(self):
-        """独立启用地图点选，在非模态浮窗展示单个滑坡属性。"""
+        """独立启用地图点选，在非模态浮窗展示单个对象属性。"""
         self.dialog._workflow_ui.inspector.start_pick()
 
     def preview(self):

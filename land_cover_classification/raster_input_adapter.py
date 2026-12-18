@@ -198,6 +198,7 @@ def probe_runtime(python_executable, path, environment=None, timeout=60):
     try:
         result = subprocess.run(
             command,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             capture_output=True,
             text=True,
             encoding="utf-8",

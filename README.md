@@ -23,12 +23,15 @@
 
 ## 安装
 
+当前为 1.0.0-rc1 候选版。请先阅读[部署步骤](docs/deployment.md)、[兼容性与回归记录](docs/compatibility.md)和[故障排查](docs/troubleshooting.md)。维护者使用[白名单构建](docs/release.md)，不要直接分发开发目录。
+
 1. 安装 QGIS 3.44+。
 2. 将 `land_cover_classification/` 目录部署到 QGIS 插件目录。
 3. 运行 `land_cover_classification/vendor/sam_runtime/create_sam_venv.bat` 或 `bash land_cover_classification/vendor/sam_runtime/create_sam_venv.sh` 创建插件统一运行环境，也可在打开插件后的安装引导中点击“开始安装”。
 4. 将训练仓导出的 PyTorch bundle 子目录放入 `land_cover_classification/models/semantic_segmentation/`。
 5. 如需使用 AI 辅助编辑，准备 `land_cover_classification/models/sam2/sam2.1_hiera_base_plus.pt`。
-6. 重启 QGIS，并在插件管理器中启用“铁路工程地质智能遥感解译系统”。
+6. 如需 SAM3 智能识别和精修，将权重放在 `land_cover_classification/models/sam3/sam3.pt`，用“运行环境”检查组件并刷新模型。详见 [SAM3 操作](docs/sam3_trial.md)。
+7. 重启 QGIS，并在插件管理器中启用“铁路工程地质智能遥感解译系统”。
 
 安装入口下载固定的独立 CPython 3.12.12（构建 20251014），创建唯一 venv；不依赖 QGIS/系统 Python。缺少环境时插件可引导安装，也可手动执行 `.bat` 或 `bash create_sam_venv.sh`，实时日志和取消使用相同流程。通用包默认清华镜像，`PIP_INDEX_URL` 可覆盖；Windows/Linux 保留隔离的 `SAM_TORCH_*` 源与 CUDA/CPU 回退，macOS 使用官方 PyPI 并按 CPU 验证。macOS Intel 当前存在官方 Torch/SAM2 依赖冲突。已有环境只验证，不自动删除、修复或重装；模型由外部提供。平台实测范围、固定资产和日志位置见 [安装文档](docs/install.md)。
 
@@ -70,13 +73,16 @@ semantic_segmentation/
     |-- model_scan.py
     |-- sam_deps_check.py
     |-- sam_worker.py
+    |-- sam3_deps_check.py
+    |-- sam3_worker.py
     |-- ai_segment_tool.py
     |-- test/
     |-- vendor/
     |   `-- sam_runtime/      # 插件统一运行环境
     `-- models/
         |-- semantic_segmentation/
-        `-- sam2/
+        |-- sam2/
+        `-- sam3/
 ```
 
 ## 大影像与 DEM 注意事项
@@ -104,9 +110,9 @@ semantic_segmentation/
 
 从“项目”页新建或打开项目目录，然后选择影像和可选 DEM。日常编辑、保存、恢复和导出均无需后端服务或 PostgreSQL。原始输入不复制到项目；项目内部引用使用相对路径，可以整体移动项目目录。外部输入缺失时可先打开项目查看保存状态，再重新定位同一影像。
 
-项目元数据存放于 `project.sqlite`；影像的工作 generation 和不可变快照分别位于 `images/<image_uuid>/working/`、`snapshots/`。同一项目只允许一个可写实例。关闭插件不会删除项目中的草稿。详见 [本地项目格式与使用](docs/local_project.md)。
+项目元数据存放于 `project.sqlite`；影像的工作 generation 和不可变快照分别位于 `images/<image_uuid>/working/`、`snapshots/`。同一项目只允许一个可写实例。关闭插件不会删除项目中的草稿。详见 [本地项目存储实现](land_cover_classification/local_project.py)。
 
-草稿固定使用 `background=0` 和 `landslide=1`。AI 与手工修改保存为 `origin=user`，模型结果为 `origin=inference`，按“用户区域 ∪ (最新推理区域 - 用户区域)”融合。局部推理仅替换 ROI 内的模型区域；SAM 负点只约束当前预览，不产生持久化排除区域。
+主推理保留 `background=0` 和 `landslide=1`，SAM3 的其他类别按名称分配编号并分色。AI 与手工修改保存为 `origin=user`，模型结果为 `origin=inference`，按“用户区域 ∪ (最新推理区域 - 用户区域)”融合。局部推理仅替换 ROI 内的模型区域；SAM 负点只约束当前预览，不产生持久化排除区域。
 
 每次 AI 追加、原生编辑提交或模型融合，先生成并校验新 GeoPackage，再复用同一可见草稿层切换数据源。成功后登记自动恢复快照；失败保留原草稿。手动保存确认当前快照，同一修订不重复复制。恢复管理展示手动历史、恢复前保留点和最新未手动确认的自动恢复。未提交编辑缓冲不承诺崩溃恢复。
 

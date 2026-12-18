@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""独立地图点选与单个滑坡属性浮窗，不占用插件面板布局。"""
+"""独立地图点选与单个对象属性浮窗，不占用插件面板布局。"""
 
 from qgis.PyQt import QtWidgets, sip
 from qgis.PyQt.QtCore import Qt, QPoint, QTimer, pyqtSignal, pyqtSlot
@@ -36,7 +36,7 @@ class FeatureInspector(QtWidgets.QWidget):
     def __init__(self, panel):
         super().__init__(panel.dialog, Qt.Tool)
         self.setObjectName('singleLandslideDetails')
-        self.setWindowTitle('滑坡详情')
+        self.setWindowTitle('草稿对象详情')
         self.setWindowModality(Qt.NonModal)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setMinimumWidth(340)
@@ -72,7 +72,7 @@ class FeatureInspector(QtWidgets.QWidget):
             self.grid.addWidget(QtWidgets.QLabel(title, self.body), row, column)
             self.grid.addWidget(value, row, column + 1, 1, 3 if name == 'ztz' else 1)
             self.values[name] = value
-        self.status = QtWidgets.QLabel('单击滑坡查看属性，Esc 关闭详情并退出点选。', self)
+        self.status = QtWidgets.QLabel('单击对象查看属性，Esc 关闭详情并退出点选。', self)
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.PlainText)
         self.status.setMinimumWidth(0)
@@ -164,7 +164,7 @@ class FeatureInspector(QtWidgets.QWidget):
         self.previous_tool = self.canvas.mapTool()
         self.canvas.setMapTool(self.tool)
         self.show_details()
-        self.status.setText('单击滑坡查看属性，Esc 关闭详情并退出点选。')
+        self.status.setText('单击对象查看属性，Esc 关闭详情并退出点选。')
         self.canvas.setFocus(Qt.OtherFocusReason)
 
     @pyqtSlot()
@@ -213,7 +213,7 @@ class FeatureInspector(QtWidgets.QWidget):
             feature = self.layer.getFeature(self.fid)
             if not feature.isValid() or str(feature['feature_uuid']) != self.feature_uuid:
                 self.clear_values()
-                self.status.setText('该滑坡已删除，请重新点选。')
+                self.status.setText('该对象已删除，请重新点选。')
                 return
             values = FeatureAttributes(self.layer, self.panel.export_context()).values(feature)
             for name, label in self.values.items():
@@ -252,4 +252,4 @@ class FeatureInspector(QtWidgets.QWidget):
         self.layer = self.identity = None
         self.clear_values()
         self.hide()
-        self.status.setText('单击滑坡查看属性，Esc 关闭详情并退出点选。')
+        self.status.setText('单击对象查看属性，Esc 关闭详情并退出点选。')

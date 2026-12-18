@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 import shutil
 import tempfile
 import uuid
 
 from qgis.PyQt.QtCore import QVariant
-from qgis.core import QgsFeature, QgsField, QgsGeometry, QgsVectorLayer, QgsWkbTypes
+from qgis.core import QgsFeature, QgsFeatureRequest, QgsField, QgsGeometry, QgsVectorLayer, QgsWkbTypes
 
 FIELD_CLASS_ID = "class_id"
 FIELD_CLASS_NAME = "class_name"
@@ -22,6 +23,45 @@ ORIGIN_INFERENCE = "inference"
 LANDSLIDE_CLASS_ID = 1
 LANDSLIDE_CLASS_NAME = "landslide"
 LAYER_NAME = "draft"
+
+
+class DraftClasses:
+    """从当前草稿恢复编号，保留 1 给原滑坡工作流，同名类别跨批次复用。"""
+
+    def __init__(self):
+        self.names = {LANDSLIDE_CLASS_ID: LANDSLIDE_CLASS_NAME}
+        self.ids = {LANDSLIDE_CLASS_NAME: LANDSLIDE_CLASS_ID}
+        self.next_id = 2
+
+    def register(self, class_id, name):
+        if (not isinstance(class_id, int) or class_id <= 0 or not isinstance(name, str)
+                or not name.strip() or name != name.strip()
+                or self.names.get(class_id, name) != name
+                or self.ids.get(name.casefold(), class_id) != class_id):
+            raise ValueError("草稿类别编号与名称冲突或无效。")
+        self.names[class_id] = name
+        self.ids[name.casefold()] = class_id
+        self.next_id = max(self.next_id, class_id + 1)
+
+    def resolve(self, name):
+        name = name.strip()
+        if name.casefold() in ("滑坡", "landslide", "landslides"):
+            return LANDSLIDE_CLASS_ID, LANDSLIDE_CLASS_NAME
+        key = name.casefold()
+        if key not in self.ids:
+            self.register(self.next_id, name)
+        class_id = self.ids[key]
+        return class_id, self.names[class_id]
+
+    @classmethod
+    def from_layer(cls, layer):
+        classes = cls()
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+        request.setSubsetOfAttributes([FIELD_CLASS_ID, FIELD_CLASS_NAME], layer.fields())
+        for feature in layer.getFeatures(request):
+            classes.register(feature[FIELD_CLASS_ID], feature[FIELD_CLASS_NAME])
+        return classes
+
 
 def layer_uri(path):
     """返回统一的 GeoPackage 图层 URI。"""
@@ -255,23 +295,104 @@ class DraftComposer:
 
     def append_user_geometry(self, session, geometry):
         """将 AI mask 作为用户区域追加，并裁掉重叠的推理区域。"""
+        return self.append_user_geometries(session, [geometry])
+
+    def append_user_geometries(self, session, geometries):
+        """一次写入全部已确认对象，只合成一代草稿。"""
+        return self.append_classified(session, ((LANDSLIDE_CLASS_NAME, geom) for geom in geometries))
+
+    def append_classified(self, session, objects):
+        """按名称分配或复用编号，不以 SAM3 的表格行号作为类别编号。"""
+        current = QgsVectorLayer(layer_uri(session.generation_path), "current", "ogr")
+        if not current.isValid():
+            raise IOError("无法读取当前草稿分类。")
+        classes = DraftClasses.from_layer(current)
         candidate = session.next_generation_path("ai_candidate")
         self.create_empty(candidate, session.input_path)
         layer = QgsVectorLayer(layer_uri(candidate), "ai_candidate", "ogr")
         if not layer.isValid() or not layer.startEditing():
             raise IOError("无法创建 AI 草稿候选图层。")
-        feature = QgsFeature(layer.fields())
-        feature.setGeometry(self._as_multipolygon(geometry))
-        feature.setAttribute(FIELD_CLASS_ID, LANDSLIDE_CLASS_ID)
-        feature.setAttribute(FIELD_CLASS_NAME, LANDSLIDE_CLASS_NAME)
-        feature.setAttribute(FIELD_SOURCE_ID, 1)
-        feature.setAttribute(FIELD_FEATURE_UUID, uuid.uuid4().hex)
-        feature.setAttribute(FIELD_ORIGIN, ORIGIN_USER)
-        feature.setAttribute(FIELD_RUN_ID, None)
-        if not layer.addFeature(feature) or not layer.commitChanges():
+        count = 0
+        try:
+            for count, (name, geometry) in enumerate(objects, 1):
+                class_id, class_name = classes.resolve(name)
+                feature = QgsFeature(layer.fields())
+                feature.setGeometry(self._as_multipolygon(geometry))
+                feature.setAttribute(FIELD_CLASS_ID, class_id)
+                feature.setAttribute(FIELD_CLASS_NAME, class_name)
+                feature.setAttribute(FIELD_SOURCE_ID, count)
+                feature.setAttribute(FIELD_FEATURE_UUID, uuid.uuid4().hex)
+                feature.setAttribute(FIELD_ORIGIN, ORIGIN_USER)
+                feature.setAttribute(FIELD_RUN_ID, None)
+                if not layer.addFeature(feature):
+                    raise IOError("无法写入 AI 草稿对象。")
+            if not count or not layer.commitChanges():
+                raise IOError("无法写入 AI 草稿候选。")
+        except Exception:
             layer.rollBack()
-            raise IOError("无法写入 AI 草稿候选。")
+            raise
         return self.compose(session, candidate, replace_inference=False)
+
+    @contextmanager
+    def _edit_object_copy(self, session, feature_uuid, prefix):
+        """在独立副本中按 UUID 定位单个对象，成功提交并校验后才可发布。"""
+        from qgis.core import QgsExpression
+        from .local_project import snapshot_gpkg
+
+        path = session.next_generation_path(prefix)
+        snapshot_gpkg(session.generation_path, path)
+        layer = QgsVectorLayer(layer_uri(path), prefix, "ogr")
+        if not layer.isValid() or not layer.startEditing():
+            raise IOError("无法打开草稿副本。")
+        try:
+            expression = QgsExpression.createFieldEqualityExpression(FIELD_FEATURE_UUID, feature_uuid)
+            matches = list(layer.getFeatures(QgsFeatureRequest().setFilterExpression(expression).setLimit(2)))
+            if len(matches) != 1:
+                raise ValueError("目标对象已变化，请重新选择。")
+            yield path, layer, matches[0]
+            if not layer.commitChanges():
+                raise IOError("无法保存草稿对象变更。")
+        except Exception:
+            layer.rollBack()
+            raise
+        self._assert_generation(path)
+
+    def delete_object(self, session, feature_uuid):
+        """只删除选中的对象，允许草稿变空。"""
+        with self._edit_object_copy(session, feature_uuid, "deleted") as (path, layer, target):
+            if not layer.deleteFeature(target.id()):
+                raise IOError("无法删除选中对象。")
+        return path
+
+    def replace_user_geometry(self, session, feature_uuid, geometry):
+        """在草稿副本中替换一个对象，保留 UUID、其他用户对象及未覆盖的推理区域。"""
+        result = self._as_multipolygon(geometry)
+        with self._edit_object_copy(session, feature_uuid, "refined") as (path, layer, target):
+            request = QgsFeatureRequest().setFilterRect(result.boundingBox())
+            for other in layer.getFeatures(request):
+                if (other.id() == target.id() or other[FIELD_CLASS_ID] != target[FIELD_CLASS_ID]
+                        or not other.geometry().intersects(result)):
+                    continue
+                if other[FIELD_ORIGIN] == ORIGIN_USER:
+                    result = result.difference(other.geometry())
+                    if result.isNull() or result.isEmpty() or result.lastError():
+                        raise ValueError("精修区域与其他用户对象重叠或裁剪失败。")
+                else:
+                    remainder = other.geometry().difference(result)
+                    if remainder.isNull() or remainder.lastError():
+                        raise ValueError("推理区域裁剪失败。")
+                    if remainder.isEmpty():
+                        ok = layer.deleteFeature(other.id())
+                    else:
+                        ok = layer.changeGeometry(other.id(), self._as_multipolygon(remainder))
+                    if not ok:
+                        raise IOError("无法更新重叠的推理对象。")
+            target.setGeometry(self._as_multipolygon(result))
+            target[FIELD_ORIGIN] = ORIGIN_USER
+            target[FIELD_RUN_ID] = None
+            if not layer.updateFeature(target):
+                raise IOError("无法保存精修对象。")
+        return path
 
     def build_inference_candidate(self, session, label_path, label_class_id,
                                   run_id):
@@ -413,13 +534,14 @@ class DraftComposer:
             for feature in snapshot.getFeatures():
                 feature_uuid = str(feature[FIELD_FEATURE_UUID] or "")
                 if feature_uuid:
-                    originals[feature_uuid] = bytes(feature.geometry().asWkb())
+                    originals[feature_uuid] = (bytes(feature.geometry().asWkb()),
+                                               feature[FIELD_CLASS_ID], feature[FIELD_CLASS_NAME])
         field_map = {field.name(): index for index, field in
                      enumerate(layer.fields())}
         for feature in layer.getFeatures():
             feature_uuid = str(feature[FIELD_FEATURE_UUID] or "")
-            changed = (not feature_uuid or
-                       originals.get(feature_uuid) != bytes(feature.geometry().asWkb()))
+            original = originals.get(feature_uuid)
+            changed = not original or original[0] != bytes(feature.geometry().asWkb())
             if not feature_uuid:
                 layer.changeAttributeValue(feature.id(),
                                            field_map[FIELD_FEATURE_UUID],
@@ -430,9 +552,9 @@ class DraftComposer:
                 layer.changeAttributeValue(feature.id(), field_map[FIELD_RUN_ID],
                                            None)
             layer.changeAttributeValue(feature.id(), field_map[FIELD_CLASS_ID],
-                                       LANDSLIDE_CLASS_ID)
+                                       original[1] if original else LANDSLIDE_CLASS_ID)
             layer.changeAttributeValue(feature.id(), field_map[FIELD_CLASS_NAME],
-                                       LANDSLIDE_CLASS_NAME)
+                                       original[2] if original else LANDSLIDE_CLASS_NAME)
 
     def _prepare_source(self, path, workspace, name, origin, run_id):
         if not path or self._feature_count(path) == 0:
@@ -441,7 +563,7 @@ class DraftComposer:
                           "{}_fixed".format(name))
         dissolved = self._run("native:dissolve", {
             "INPUT": fixed,
-            "FIELD": [],
+            "FIELD": [FIELD_CLASS_ID, FIELD_CLASS_NAME],
             "SEPARATE_DISJOINT": False,
         }, workspace, "{}_dissolved".format(name))
         parts = self._run("native:multiparttosingleparts", {"INPUT": dissolved},
@@ -459,10 +581,6 @@ class DraftComposer:
             if required not in fields:
                 raise IOError("草稿合成结果缺少字段: {}".format(required))
         for feature in layer.getFeatures():
-            layer.changeAttributeValue(feature.id(), fields[FIELD_CLASS_ID],
-                                       LANDSLIDE_CLASS_ID)
-            layer.changeAttributeValue(feature.id(), fields[FIELD_CLASS_NAME],
-                                       LANDSLIDE_CLASS_NAME)
             layer.changeAttributeValue(feature.id(), fields[FIELD_ORIGIN], origin)
             if origin == ORIGIN_USER:
                 layer.changeAttributeValue(feature.id(), fields[FIELD_RUN_ID], None)
@@ -553,8 +671,8 @@ class DraftComposer:
             feature.SetGeometry(ogr.ForceToMultiPolygon(geometry.Clone()))
             origin = source_feature.GetField(FIELD_ORIGIN) or ORIGIN_USER
             origin = origin if origin in (ORIGIN_USER, ORIGIN_INFERENCE) else ORIGIN_USER
-            feature.SetField(FIELD_CLASS_ID, LANDSLIDE_CLASS_ID)
-            feature.SetField(FIELD_CLASS_NAME, LANDSLIDE_CLASS_NAME)
+            feature.SetField(FIELD_CLASS_ID, source_feature.GetField(FIELD_CLASS_ID))
+            feature.SetField(FIELD_CLASS_NAME, source_feature.GetField(FIELD_CLASS_NAME))
             feature.SetField(FIELD_SOURCE_ID, source_id)
             feature_uuid = str(
                 source_feature.GetField(FIELD_FEATURE_UUID) or "").strip()

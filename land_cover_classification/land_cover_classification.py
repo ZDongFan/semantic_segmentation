@@ -11,7 +11,7 @@
         email                : 819754924@qq.com
  ***************************************************************************/
 """
-from qgis.PyQt.QtCore import QSettings, QTranslator, QCoreApplication, QTimer, Qt
+from qgis.PyQt.QtCore import QLocale, QSettings, QTranslator, QCoreApplication, QTimer, Qt
 from qgis.PyQt import sip
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction, QDockWidget
@@ -57,7 +57,7 @@ class LandCoverClassification:
         # 插件目录
         self.plugin_dir = os.path.dirname(__file__)
         # 初始化本地化
-        locale = QSettings().value('locale/userLocale')[0:2]
+        locale = (QSettings().value('locale/userLocale') or QLocale.system().name())[:2]
         locale_path = os.path.join(
             self.plugin_dir,
             'i18n',

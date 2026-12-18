@@ -1,0 +1,2 @@
+torch==2.11.0+cpu --hash=sha256:1abeaa46fa7532ed35ed79146f4de5d7a9d4b30462c98052ea4ddfe781ea3eca
+torchvision==0.26.0+cpu --hash=sha256:52aa8401850a9792e71a8a1e65ac004e2b23622a6b6fd278cd11179efbefc65b

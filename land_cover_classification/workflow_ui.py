@@ -106,6 +106,9 @@ class WorkflowUi(QObject):
         self.reset_parameters = QtWidgets.QPushButton("恢复当前模型默认参数", d)
         self.reset_parameters.clicked.connect(d._on_model_changed)
         d.modelLayout.addWidget(self.reset_parameters)
+        self.runtime_button = QtWidgets.QPushButton("运行环境", d)
+        self.runtime_button.clicked.connect(d._show_runtime_installer)
+        d.modelLayout.addWidget(self.runtime_button)
         for widget in (d.modelRootLabel, d.modelRootEdit, d.browseModelRootBtn,
                        d.refreshModelsBtn, d.modelStatusLabel):
             widget.show()
@@ -116,13 +119,16 @@ class WorkflowUi(QObject):
         grid.addWidget(self.draft_summary, 0, 0, 1, 2)
         self.attributes = QtWidgets.QPushButton("查看属性", draft)
         self.attributes.clicked.connect(lambda: d._project_panel.invoke(d._project_panel.preview))
-        self.locate = QtWidgets.QPushButton("放大当前选中滑坡", draft)
+        self.locate = QtWidgets.QPushButton("放大选中对象", draft)
         self.locate.clicked.connect(self._locate)
         grid.addWidget(self.attributes, 1, 0)
         grid.addWidget(self.locate, 1, 1)
         self.edit_hint = self._label("使用 QGIS 原生编辑工具修改草稿边界；提交后写入本地草稿。")
         grid.addWidget(self.edit_hint, 2, 0, 1, 2)
         d.draftLayout.insertWidget(0, draft)
+        from .sam3_panel import Sam3Panel
+        self.sam3 = Sam3Panel(d)
+        d.draftLayout.insertWidget(1, self.sam3)
         self.ai_hint = self._label()
         # 窄侧栏按两列布局，长中文按钮不再挤在同一行。
         positions = (
@@ -175,7 +181,7 @@ class WorkflowUi(QObject):
     def busy(self):
         d = self.dialog
         p = d._project_panel
-        return bool(p.busy or p.switching or d._process is not None
+        return bool(self.sam3.busy or p.busy or p.switching or d._process is not None
                     or getattr(d, "_adapter_busy", False)
                     or d._ai_predicting or d._ai_appending
                     or getattr(d, "_export_busy", False)
@@ -191,6 +197,7 @@ class WorkflowUi(QObject):
         path = d._input_path
         image_ready = bool(p.active and path and os.path.isfile(path)
                            and same_source_path(path, p.image["image_path"]))
+        self.sam3.sync(p.image if image_ready else None, busy)
         layer = d._draft_layer
         draft = bool(d._draft_session.is_active and d._layer_is_usable(layer))
         associated = bool(image_ready and draft

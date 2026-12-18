@@ -228,6 +228,18 @@ main() {
     fi
     select_platform "$system" "$machine" "$arm_capable"
     echo "[stage] Platform: $PLATFORM"
+    if [[ "$system" == Linux ]]; then
+        [[ "$(getconf LONG_BIT)" == 64 ]] || { echo '仅支持 64 位 Linux'; return 1; }
+        local libc libs
+        libc="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+        if ! awk -v v="$libc" 'BEGIN {split(v,a,/[ .]/); exit !(a[1]=="glibc" && (a[2]>2 || (a[2]==2 && a[3]>=35)))}'; then
+            echo "需要 glibc 2.35 或以上，检测到 $libc"; return 1
+        fi
+        libs="$(ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null || true)"
+        for tool in libstdc++.so.6 libgcc_s.so.1 libz.so.1; do
+            [[ "$libs" == *"$tool "* ]] || { echo "缺少 64 位动态库或无法读取库缓存 $tool"; return 1; }
+        done
+    fi
     [[ -z "${SAM_PYTHON:-}" ]] || echo 'SAM_PYTHON is no longer used; standalone CPython 3.12.12 is downloaded.'
     [[ -z "${SAM_RECREATE:-}" ]] || echo 'SAM_RECREATE is no longer supported; existing environments are checked only.'
     for tool in tar awk tee; do command -v "$tool" >/dev/null || { echo "Required tool missing: $tool"; return 1; }; done
@@ -240,6 +252,14 @@ main() {
     target_parent="$(dirname "$target")"
     while [[ ! -e "$target_parent" ]]; do target_parent="$(dirname "$target_parent")"; done
     [[ -d "$target_parent" && -w "$target_parent" ]] || { echo "Runtime parent is not writable: $target_parent"; return 1; }
+    if [[ "$system" == Linux && ! -e "$target" ]]; then
+        for tool in "$SCRIPT_DIR" "$target_parent"; do
+            if command -v findmnt >/dev/null && findmnt -no OPTIONS -T "$tool" | grep -qw noexec; then
+                echo "文件系统禁止执行程序 $tool"; return 1
+            fi
+            df -Pk "$tool" | awk 'END {exit !($4 >= 2097152)}' || { echo "可用空间不足 2 GiB $tool"; return 1; }
+        done
+    fi
     base="$SCRIPT_DIR/python-3.12.12-20251014"
     python="$base/python/bin/python3"
     lock="$SCRIPT_DIR/.bootstrap-lock"

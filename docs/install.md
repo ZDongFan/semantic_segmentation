@@ -6,10 +6,11 @@
 land_cover_classification/vendor/sam_runtime/venv/
 ```
 
-这套环境同时服务两个功能：
+这套环境服务以下功能。
 
 - PyTorch bundle 主推理
 - SAM2 AI 辅助编辑
+- SAM3 智能识别和单对象精修
 
 Windows 下脚本固定将 venv 实体放在 `%LOCALAPPDATA%\LCCRuntime\venv`，并在插件目录的 `vendor\sam_runtime\venv` 创建目录联接。这样可以避免 QGIS 默认插件路径过长导致 wheel 安装失败；插件代码和验证命令仍使用原有入口路径。
 
@@ -17,7 +18,7 @@ Windows 下脚本固定将 venv 实体放在 `%LOCALAPPDATA%\LCCRuntime\venv`，
 
 ## 一、部署插件目录
 
-将仓库中的 `land_cover_classification/` 目录复制到 QGIS 插件目录。
+从[候选发布包](release.md)解压 `land_cover_classification/`，按[部署说明](deployment.md)复制到 QGIS 插件目录。不要复制已有 venv 或模型。候选支持范围见[实测记录](compatibility.md)。
 
 Windows 默认目录：
 
@@ -34,6 +35,8 @@ Linux 默认目录：
 ## 二、创建插件统一运行环境
 
 插件要求 QGIS 3.44+。安装入口优先使用预置包，否则下载 **python-build-standalone 完整 CPython 3.12.12，构建 20251014**，以该独立解释器创建不继承系统 site-packages 的 venv；不使用 embeddable ZIP，也不使用 QGIS 或系统 Python 创建环境。安装需要联网。模型由外部提供，准备齐全后推理可离线运行。
+
+Linux 候选面向 x86_64 和 glibc 2.35 以上系统（含 2.35）。需要可执行、可写目录和 libstdc++、libgcc_s、libz。Windows 要求 64 位 Intel / AMD 系统。启动前保留原有平台检查，macOS 不在本轮验收范围。
 
 ### 插件引导安装
 
@@ -88,7 +91,7 @@ Windows 从系统注册表读取原生架构并检查操作系统位数；32 位
 
 预置包仅跳过 CPython 下载；后续依赖安装仍使用现有来源和配置，需要联网。通用依赖的清华镜像和 `PIP_INDEX_URL`、Torch 来源及已有环境只验证行为不变。
 
-预置目录允许提交固定 Windows 包 `cpython-3.12.12+20251014-x86_64-pc-windows-msvc-install_only.tar.gz` 和空的 .gitkeep 占位文件；其他平台、其他版本的归档与临时文件仍由 Git 忽略。`pb_tool.cfg` 的 `extra_dirs: vendor models` 已覆盖本目录，无需修改构建配置。发布时默认携带已提交的 Windows 包，也可在干净的插件暂存目录中人工附带其他平台归档并打成 ZIP；`git archive` 会包含所选提交中的 Windows 包，被忽略的其他本地包需在发布暂存目录补入。不要将本机 venv、下载缓存或日志随包发布。
+预置目录允许提交固定 Windows 包 `cpython-3.12.12+20251014-x86_64-pc-windows-msvc-install_only.tar.gz` 和空的 .gitkeep 占位文件；其他平台、其他版本的归档与临时文件仍由 Git 忽略。正式 ZIP 仅通过 `scripts/build_release.py` 的精确白名单带入 Windows 归档。
 
 ### 目录、重复执行与缓存
 
@@ -130,11 +133,11 @@ PIP_INDEX_URL=https://pypi.org/simple bash '<插件目录>/vendor/sam_runtime/cr
 
 通用源出错时保留诊断，不自动更换。已有未完成 venv 不会因改了索引而自动补装。下载和 pip 继承已配置的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`，保留 TLS 证书校验；可通过系统可信证书或工具支持的 CA 配置使用企业代理，不关闭校验。
 
-Windows/Linux 保留 `SAM_TORCH_CPU_INDEX`（默认 `https://download.pytorch.org/whl/cpu`）、`SAM_TORCH_CUDA_INDEX`、`SAM_TORCH_CUDA_INDEXES`、`SAM_TORCH_PACKAGES`。检测 NVIDIA 环境后按驱动能力尝试 cu128、cu126、cu124、cu121、cu118；CUDA wheel 安装、加载或 GPU 张量运算失败后回退 CPU wheel。没有 NVIDIA 环境时直接使用 CPU。CUDA 和 CPU 均失败会终止，不保证所有机器都能成功安装。
+Windows/Linux 保留 `SAM_TORCH_CPU_INDEX`（默认 `https://download.pytorch.org/whl/cpu`）、`SAM_TORCH_CUDA_INDEX`、`SAM_TORCH_CUDA_INDEXES`、`SAM_TORCH_PACKAGES`。检测 NVIDIA 环境后按驱动能力尝试有候选锁的 cu128、cu126；CUDA wheel 安装、加载或 GPU 张量运算失败后回退 CPU wheel。没有 NVIDIA 环境时直接使用 CPU。CUDA 和 CPU 均失败会终止，不保证所有机器都能成功安装。
 
 macOS 不探测 CUDA，从官方 PyPI 安装平台匹配的 Torch/torchvision wheel，并关闭 SAM2 CUDA 扩展；显式 CUDA 源会报告不适用。当前设备选择仍为 CUDA/CPU，macOS 按 CPU 验收，没有增加 MPS 逻辑。
 
-Torch 步骤清除通用 `PIP_*` 来源配置、禁用 pip 配置文件，使用 `--isolated` 和显式索引，仅接受 wheel，ABI/平台由 pip 选择。通用依赖安装使用已安装 Torch/torchvision 的精确约束及已有构建环境，禁止替换专用 wheel；最终再次检查版本及功能。Windows/Linux 只有检测到 `nvcc` 和 C/C++ 工具链且没有显式设置 `SAM2_BUILD_CUDA=0` 时启用 SAM2 CUDA 扩展。
+Torch 步骤清除通用 `PIP_*` 来源配置、禁用 pip 配置文件，使用 `--isolated` 和显式索引，仅接受 wheel，ABI/平台由 pip 选择。Windows/Linux 从 runtime_manifest.json 读取平台锁，校验锁、预置资源和 wheel 哈希，再以 --no-index 和 --no-deps 安装。依赖缓存位于插件运行目录 downloads 下，按平台、计算模式与锁哈希分组。自定义 HTTPS CUDA 索引地址以 cu128 或 cu126 结尾，SAM_TORCH_PACKAGES 可指定包名或清单内精确版本，指定本地构建后不允许跨构建回退。只有显式请求 SAM2_BUILD_CUDA=1、CUDA 运算通过且具有 nvcc 和编译器时才尝试可选扩展。默认使用预制基础 wheel。
 
 **macOS Intel 当前没有完整官方 Torch/SAM2 组合。** [PyPI Torch 文件列表](https://pypi.org/pypi/torch/json) 中官方 macOS x86_64 wheel 最高为 2.2.2；当前 [SAM2 1.1.0 源包](https://pypi.org/project/sam2/1.1.0/) 要求 `torch>=2.5.1`、`torchvision>=0.20.1`。安装器明确报告此依赖冲突并保留 Python、venv 及日志，不安装旧 Torch、不降级到 SAM1。Python 资产可用不能据此标记完整支持。
 
@@ -201,6 +204,8 @@ land_cover_classification/models/sam2/sam2.1_hiera_base_plus.pt
 ```
 
 请将 `sam2.1_hiera_base_plus.pt` 放到上述路径。SAM 权重不是 PyTorch 主推理的必需项；只运行语义分割时可以暂时不准备，但启动 AI 辅助编辑前必须存在。
+
+SAM3 权重放在 `models/sam3/sam3.pt`。旧位置只提示复制，安装器不迁移模型。统一解释器执行 `sam3_deps_check.py --json` 查看组件、资源、GPU 和权重状态。完整环境检查包含不带模型的 SAM3 接口、CLIP 分词、Shapely、Pyproj 和 Pyogrio 读写。成功记录写入 venv 内 runtime-state.json。遇到旧环境、权限或校验问题请查阅[故障排查](troubleshooting.md)。
 
 ## 五、首次运行
 

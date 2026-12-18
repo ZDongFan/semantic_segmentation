@@ -20,6 +20,37 @@ class WorkflowUiTest(unittest.TestCase):
     tearDown = fixtures.ProjectWorkflowTest.tearDown
     add_feature = fixtures.ProjectWorkflowTest.add_feature
 
+    def test_fresh_profile_without_language(self):
+        """首次启用插件时，用户配置可能还没有语言设置。"""
+        from .. import classFactory
+        with patch("land_cover_classification.land_cover_classification.QSettings") as settings:
+            settings.return_value.value.return_value = None
+            self.assertIs(classFactory(self.iface).iface, self.iface)
+
+    def test_runtime_dialog_is_lightweight(self):
+        """不安装、不导入依赖，复用窗口并检查分片日志和进度。"""
+        from .. import pytorch_deps_check
+        with patch.object(pytorch_deps_check, "venv_ready", return_value=False), \
+                patch.object(pytorch_deps_check, "check_runtime", side_effect=AssertionError("启动时探测了依赖")):
+            self.dialog.check_runtime_on_startup()
+            installer = self.dialog._runtime_install_dialog
+            self.dialog._workflow_ui.runtime_button.click()
+            self.assertIs(self.dialog._runtime_install_dialog, installer)
+            self.assertTrue(installer._start.isEnabled())
+            self.assertFalse(installer._running)
+            self.assertIn("SAM3", installer._models.text())
+            raw = "下载 https://user:secret@example.org/path?key=hidden\n".encode()
+            with patch.object(installer._process, "readAllStandardOutput",
+                              side_effect=[raw[:2], raw[2:19], raw[19:]]):
+                for _ in range(3):
+                    installer._read_output()
+            self.assertIn("下载", installer._output.toPlainText())
+            self.assertNotIn("secret", installer._output.toPlainText())
+            self.assertNotIn("hidden", installer._output.toPlainText())
+            installer._append("[download] 4 10 0.5")
+            self.assertEqual(installer._progress.value(), 40)
+            installer.close()
+
     def test_empty_generation_is_actionable(self):
         self.dialog._ensure_draft_session(self.image_path)
         self.dialog._publish_draft_generation(self.dialog._draft_session.generation_path)

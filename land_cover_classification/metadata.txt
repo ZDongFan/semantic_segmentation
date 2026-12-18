@@ -6,8 +6,8 @@
 name=铁路工程地质智能遥感解译系统
 qgisMinimumVersion=3.44
 qgisMaximumVersion=3.99
-description=基于 PyTorch bundle 的遥感影像语义分割插件，支持可选 DEM 规则后处理与 SAM AI 辅助编辑。
-version=0.1
+description=基于 PyTorch bundle 的遥感影像语义分割插件，支持可选 DEM 规则后处理与 SAM2 辅助编辑及 SAM3 智能识别与精修。
+version=1.0.0-rc1
 author=zdf
 email=819754924@qq.com
 

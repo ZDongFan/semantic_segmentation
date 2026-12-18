@@ -28,15 +28,15 @@ class AttributeBrowser(QtWidgets.QDialog):
         self.offset = 0
         self.fids = []
         self._syncing = False
-        self.setWindowTitle("当前滑坡列表 · 只读")
+        self.setWindowTitle("草稿对象列表 · 只读")
         self.setModal(False)
         layout = QtWidgets.QVBoxLayout(self)
-        hint = QtWidgets.QLabel("单击表格高亮，双击定位；地图点选请使用项目页的“查看单个滑坡属性”。\n"
+        hint = QtWidgets.QLabel("单击表格高亮，双击定位；地图点选请使用项目页的“查看单个对象属性”。\n"
                                 "空白表示未赋值；字段不写回草稿，发布和导出仍按各自规则计算。")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         controls = QtWidgets.QHBoxLayout()
-        self.selected = QtWidgets.QCheckBox("仅看选中滑坡")
+        self.selected = QtWidgets.QCheckBox("仅看选中对象")
         self.selected.toggled.connect(self.reset_page)
         controls.addWidget(self.selected)
         self.search = QtWidgets.QLineEdit()
@@ -68,8 +68,8 @@ class AttributeBrowser(QtWidgets.QDialog):
         self.view.currentIndexChanged.connect(self.show_fields)
         footer.addWidget(self.view)
         for text, callback in [("上一页", self.previous_page), ("下一页", self.next_page),
-                               ("上一个滑坡", lambda: self.navigate(-1)),
-                               ("下一个滑坡", lambda: self.navigate(1)), ("定位", self.locate)]:
+                               ("上一个对象", lambda: self.navigate(-1)),
+                               ("下一个对象", lambda: self.navigate(1)), ("定位", self.locate)]:
             button = QtWidgets.QPushButton(text)
             button.clicked.connect(callback)
             footer.addWidget(button)

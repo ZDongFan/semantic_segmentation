@@ -2,6 +2,8 @@
 """LandCoverClassification 对话框。"""
 
 import codecs
+import platform
+from pathlib import Path
 import json
 import shlex
 import math
@@ -19,9 +21,10 @@ from qgis.PyQt.QtCore import (
     QSettings,
     Qt,
     QTimer,
+    QUrl,
     QVariant,
 )
-from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtGui import QColor, QDesktopServices
 
 from qgis.core import (
     QgsApplication,
@@ -29,6 +32,7 @@ from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsFeature,
+    QgsFeatureRequest,
     QgsField,
     QgsFillSymbol,
     QgsGeometry,
@@ -47,7 +51,7 @@ from qgis.core import (
 from qgis.gui import QgsFileWidget, QgsRubberBand
 
 from . import pytorch_deps_check
-from . import sam_deps_check
+from . import sam_deps_check, sam3_deps_check
 from .vendor.sam_runtime.runtime_setup import clean_environment, redact
 from .ai_edit_controller import AiEditController
 from .ai_segment_tool import AiSegmentMapTool
@@ -303,10 +307,11 @@ class RuntimeInstallDialog(QtWidgets.QDialog):
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.setWindowTitle("安装插件统一运行环境")
+        self.setWindowTitle("AI 运行环境")
         self.resize(760, 480)
         self.setModal(False)
         self._running = False
+        self._installed_mode = ""
         self._cancelled = False
         self._buffer = ""
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -315,8 +320,18 @@ class RuntimeInstallDialog(QtWidgets.QDialog):
         self._log_path = ""
         self._script = pytorch_deps_check._create_script_path()
         layout = QtWidgets.QVBoxLayout(self)
+        self._device = QtWidgets.QLabel()
+        self._device.setWordWrap(True)
+        layout.addWidget(self._device)
+        self._models = QtWidgets.QLabel()
+        self._models.setWordWrap(True)
+        layout.addWidget(self._models)
+        self._progress = QtWidgets.QProgressBar()
+        self._progress.setRange(0, 0)
+        self._progress.hide()
+        layout.addWidget(self._progress)
         self._stage = QtWidgets.QLabel(
-            "下载独立 Python 3.12，创建 venv 并安装依赖。安装需要联网，模型由外部提供。")
+            "安装独立 Python、PyTorch、SAM2.1、SAM3 和地理处理组件。首次安装需联网，模型另行放置。")
         self._stage.setWordWrap(True)
         layout.addWidget(self._stage)
         self._output = QtWidgets.QPlainTextEdit()
@@ -326,7 +341,19 @@ class RuntimeInstallDialog(QtWidgets.QDialog):
         self._start = QtWidgets.QPushButton("开始安装")
         self._copy = QtWidgets.QPushButton("复制手动安装命令")
         self._close = QtWidgets.QPushButton("关闭")
-        for button in (self._start, self._copy, self._close):
+        self._check = QtWidgets.QPushButton("检查环境")
+        self._check.clicked.connect(self._diagnose)
+        actions = QtWidgets.QHBoxLayout()
+        for label, slot in (
+                ("打开模型目录", lambda: self._open(sam3_deps_check.ROOT / "models")),
+                ("刷新模型", self._refresh_models),
+                ("查看日志", self._open_logs),
+                ("复制诊断", lambda: QtWidgets.QApplication.clipboard().setText(self._output.toPlainText()))):
+            action = QtWidgets.QPushButton(label)
+            action.clicked.connect(slot)
+            actions.addWidget(action)
+        layout.addLayout(actions)
+        for button in (self._start, self._check, self._copy, self._close):
             buttons.addWidget(button)
         layout.addLayout(buttons)
         self._start.clicked.connect(self._begin)
@@ -338,6 +365,105 @@ class RuntimeInstallDialog(QtWidgets.QDialog):
         self._process.finished.connect(self._finished)
         self._process.errorOccurred.connect(self._error)
 
+        self._model_status()
+        self._gpu = QProcess(self)
+        self._gpu.finished.connect(self._device_info)
+        self._gpu.errorOccurred.connect(self._device_info)
+        self._device_info()
+        if shutil.which("nvidia-smi"):
+            self._gpu.start("nvidia-smi", ["--query-gpu=name,driver_version", "--format=csv,noheader"])
+            QTimer.singleShot(10000, self._gpu.kill)
+        self._diagnostic = QProcess(self)
+        self._diagnostic.finished.connect(self._diagnosed)
+        self._diagnostic.errorOccurred.connect(self._diagnostic_error)
+        self._buttons()
+
+    def _device_info(self, *_):
+        gpu = bytes(self._gpu.readAllStandardOutput()).decode("utf8", "replace").strip()
+        mode = "CUDA（计算验证失败时回退 CPU）" if gpu else "CPU（未检测到 NVIDIA）"
+        label = f"{platform.system()} {platform.release()} · {platform.machine()} · {64 if sys.maxsize > 2**32 else 32} 位 · QGIS {Qgis.QGIS_VERSION}"
+        try:
+            from .vendor.sam_runtime.runtime_setup import local_platform, manifest
+            locks = manifest()["platforms"][local_platform()]["locks"]
+            groups = [locks["common"], locks["cu128" if gpu else "cpu"]]
+            if all(group["size_known"] for group in groups):
+                size = sum(group["download_bytes"] for group in groups) / 2**30
+                label += f"\n预计依赖下载 {size:.2f} GiB，建议预留 {max(2, size * 3):.1f} GiB（未计缓存与回退）"
+        except (OSError, KeyError, ValueError, RuntimeError) as exc:
+            label += f"\n清单提示 {exc}"
+        self._device.setText(f"{label}\n{gpu} 推荐 {mode}")
+
+    def _buttons(self):
+        ready = pytorch_deps_check.venv_ready()
+        busy = self._running or self._diagnostic.state() != QProcess.NotRunning
+        self._check.setEnabled(ready and not busy)
+        self._start.setEnabled(not ready and not busy)
+        if ready and not busy and not self._log_path:
+            root = sam3_deps_check.RUNTIME / "venv"
+            state = "已发现旧版或未登记的独立解释器"
+            if (root / ".installing").exists():
+                state = "安装未完成，已保留目录"
+            elif (root / "runtime-state.json").is_file():
+                try:
+                    data = json.loads((root / "runtime-state.json").read_text("utf8"))
+                    state = f"已安装 {data['version']} · {data['mode'].upper()}"
+                except (KeyError, AttributeError, TypeError, ValueError, OSError):
+                    state = "环境状态记录异常"
+            self._stage.setText(f"{state}。请点击检查环境查看可用组件。")
+
+    def _refresh_models(self):
+        self.parent()._refresh_models()
+        self._model_status()
+
+    def _model_status(self):
+        count = self.parent().modelCombo.count()
+        sam2 = "已放置" if sam_deps_check.model_ready() else "缺少 models/sam2/sam2.1_hiera_base_plus.pt"
+        try:
+            sam3_deps_check.require_model()
+            sam3 = "已放置"
+        except OSError as exc:
+            sam3 = str(exc)
+        self._models.setText(f"模型文件  ·  主模型清单 {count} 个  ·  SAM2 {sam2}\nSAM3 {sam3}")
+
+    def _open(self, path):
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self._append(f"无法打开 {path}")
+
+    def _open_logs(self):
+        root = (Path(os.getenv("LOCALAPPDATA", "")) / "LCCRuntime" if os.name == "nt"
+                else sam3_deps_check.RUNTIME)
+        if (root / "logs").is_dir():
+            self._open(root / "logs")
+        else:
+            self._append("尚无安装日志。")
+
+    def _diagnose(self):
+        env = QProcessEnvironment()
+        for key, value in sam_deps_check.runtime_environment().items():
+            env.insert(key, value)
+        self._diagnostic.setProcessEnvironment(env)
+        self._diagnostic.start(sam3_deps_check.default_python_executable(),
+                               [sam3_deps_check.__file__, "--json"])
+        self._append("正在独立子进程中检查环境……")
+        self._buttons()
+
+    def _diagnostic_error(self, *_):
+        self._append(self._diagnostic.errorString())
+        self._buttons()
+
+    def _diagnosed(self, *_):
+        raw = bytes(self._diagnostic.readAllStandardOutput()).decode("utf8", "replace")
+        try:
+            values = json.loads(raw)
+            labels = dict(environment="运行环境", main="主推理", geo="地理组件", gpu="GPU",
+                          model="SAM3 权重", assets="离线资源", python_path="解释器")
+            for name, value in values.items():
+                if name != "ok":
+                    self._append(f"{labels.get(name, name)}  {value}")
+        except ValueError:
+            self._append(raw + bytes(self._diagnostic.readAllStandardError()).decode("utf8", "replace"))
+        self._buttons()
+
     def _copy_command(self):
         """Windows 命令可直接粘贴到 PowerShell，其他系统显式使用 Bash。"""
         command = ("& '" + self._script.replace("'", "''") + "'" if os.name == "nt"
@@ -346,17 +472,29 @@ class RuntimeInstallDialog(QtWidgets.QDialog):
 
     def _append(self, text):
         """只显示完整解码后的脱敏行，防止分块边界泄漏 URL 凭据。"""
+        if text.startswith("[download] "):
+            fields = text.split()
+            if len(fields) == 4 and all(n.isdigit() for n in fields[1:3]):
+                current, total = map(int, fields[1:3])
+                self._progress.setRange(0, 100 if total else 0)
+                if total:
+                    self._progress.setValue(min(100, current * 100 // total))
+                self._stage.setText(f"当前文件已下载 {current / 2**20:.1f} MiB · {fields[3]} MiB/s")
+                return
         text = redact(text)
         self._output.appendPlainText(text.rstrip("\r\n"))
         if self._logfile:
             self._logfile.write(text.rstrip("\r\n") + "\n")
             self._logfile.flush()
+        if text.startswith("[stage] 已验证计算模式 "):
+            self._installed_mode = text.split()[-1]
         if text.startswith("[stage]"):
+            self._progress.setRange(0, 0)
             self._stage.setText(text.strip())
 
     def _begin(self):
         """QProcess 启动脚本，QGIS 主进程只接收文本日志。"""
-        if self._running:
+        if self._running or self._diagnostic.state() != QProcess.NotRunning:
             return
         try:
             log_dir = (os.path.join(os.environ["LOCALAPPDATA"], "LCCRuntime", "logs")
@@ -365,7 +503,7 @@ class RuntimeInstallDialog(QtWidgets.QDialog):
             self._log_path = os.path.join(log_dir, "qgis-install-{}.log".format(uuid.uuid4().hex))
             self._logfile = open(self._log_path, "w", encoding="utf-8")
             self._cancel_file = self._log_path + ".cancel"
-        except OSError as exc:
+        except (KeyError, OSError) as exc:
             self._append("无法创建安装日志: {}".format(exc))
             return
         env = QProcessEnvironment()
@@ -374,8 +512,12 @@ class RuntimeInstallDialog(QtWidgets.QDialog):
         env.insert("LCC_CANCEL_FILE", self._cancel_file)
         self._process.setProcessEnvironment(env)
         self._process.setWorkingDirectory(os.path.dirname(self._script))
+        self._cancelled = False
+        self._decoder.reset()
+        self._installed_mode = ""
         self._running = True
-        self._start.setEnabled(False)
+        self._buttons()
+        self._progress.show()
         self._close.setText("取消安装")
         self._append("界面日志: {}".format(self._log_path))
         self._stage.setText("正在启动安装入口……")
@@ -411,6 +553,12 @@ class RuntimeInstallDialog(QtWidgets.QDialog):
                    exit_status == QProcess.NormalExit and pytorch_deps_check.venv_ready())
         result = "安装完成，环境已就绪；可关闭后手动运行推理。" if success else (
             "安装已取消，已保留目录及日志。" if self._cancelled else "安装未完成，请查看上方原始错误。")
+        self._progress.hide()
+        self._buttons()
+        if success:
+            if self._installed_mode:
+                result = f"安装完成，已通过 {self._installed_mode} 验证。请放置模型并刷新。"
+            self.parent()._workflow_ui.refresh()
         self._stage.setText(result)
         self._append("{}\n退出码: {}；进程状态: {}\n日志: {}".format(
             result, exit_code, exit_status, self._log_path))
@@ -1262,10 +1410,15 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         generation = self._validate_draft_generation(generation)
         layer = self._find_reusable_session_draft_layer()
         created_layer = layer is None
+        previous_style = None
         if created_layer:
             layer = self._load_session_draft_layer(generation)
         else:
             self._connect_session_draft_layer(layer)
+            # setDataSource 可能重置渲染器，先保存当前分类的勾选状态和符号。
+            renderer = layer.renderer()
+            if isinstance(renderer, QgsCategorizedSymbolRenderer) and renderer.classAttribute() == FIELD_CLASS_ID:
+                previous_style = renderer.clone()
 
         try:
             self._draft_session.activate_generation(generation, layer)
@@ -1288,7 +1441,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         self._mark_session_draft_layer(layer)
 
         try:
-            self._apply_vector_style(layer, draft=True)
+            self._apply_vector_style(layer, draft=True, previous_style=previous_style)
             self._place_layer_above_input(layer)
             self._mark_session_draft_layer(layer)
             self._activate_layer(layer)
@@ -2092,7 +2245,6 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         root = QgsProject.instance().layerTreeRoot()
         current_node = root.findLayer(layer.id())
         if current_node is not None:
-            current_node.setItemVisibilityChecked(True)
             return
         input_node = (root.findLayer(self._input_layer.id())
                       if self._input_layer is not None else None)
@@ -2228,6 +2380,10 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
 
     def _prepare_inference_context(self):
         """校验并收集全图与局部推理共用参数。"""
+        if getattr(self, "_workflow_ui", None):
+            if self._workflow_ui.sam3.busy:
+                return None
+            self._workflow_ui.sam3.release()
         if self.modelCombo.count() == 0:
             self._warn("尚未选择模型。")
             return None
@@ -2370,6 +2526,10 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
                 pass
 
     def _on_draw_inference_roi(self):
+        if getattr(self, "_workflow_ui", None):
+            if self._workflow_ui.sam3.busy:
+                return
+            self._workflow_ui.sam3.release()
         input_path = self._resolve_input_path()
         if not input_path or not os.path.isfile(input_path):
             self._warn("请先选择有效的输入影像。")
@@ -2864,36 +3024,41 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         template = None
         if result != 0:
             raise IOError("草稿矢量图层栅格化失败。")
-    def _apply_vector_style(self, layer, draft):
+    def _apply_vector_style(self, layer, draft, previous_style=None):
         categories = []
-        values = self._known_class_ids(layer)
-        for class_id in values:
+        labels = self._draft_class_labels(layer)
+        previous = {c.value(): c for c in previous_style.categories()} if previous_style else {}
+        if previous and {key: c.label() for key, c in previous.items()} == labels:
+            layer.setRenderer(previous_style)
+            layer.triggerRepaint()
+            return
+        for class_id, label in sorted(labels.items()):
+            if class_id in previous and previous[class_id].label() == label:
+                categories.append(previous[class_id])
+                continue
             color = self._class_color(class_id)
             alpha = "90" if draft else "170"
             symbol = QgsFillSymbol.createSimple({
                 "color": "{},{},{},{}".format(
                     color.red(), color.green(), color.blue(), alpha),
-                "outline_color": "30,30,30,220",
+                "outline_color": color.darker(125).name(),
                 "outline_width": "0.3",
             })
-            label = self._class_name(class_id)
             categories.append(QgsRendererCategory(class_id, symbol, label))
         renderer = QgsCategorizedSymbolRenderer(FIELD_CLASS_ID, categories)
         layer.setRenderer(renderer)
         layer.triggerRepaint()
 
-    def _known_class_ids(self, layer):
-        values = set()
-        for feature in layer.getFeatures():
+    def _draft_class_labels(self, layer):
+        """仅取分类属性构建图例，类别编号和颜色随草稿持久化。"""
+        values = {}
+        request = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+        request.setSubsetOfAttributes([FIELD_CLASS_ID, FIELD_CLASS_NAME], layer.fields())
+        for feature in layer.getFeatures(request):
             class_id = self._safe_int(feature[FIELD_CLASS_ID], 0)
             if not self._is_background_class_id(class_id):
-                values.add(class_id)
-        if not values and self._class_labels:
-            values = {
-                class_id for class_id in range(len(self._class_labels))
-                if not self._is_background_class_id(class_id)
-            }
-        return sorted(values)
+                values[class_id] = '滑坡' if class_id == 1 else self._feature_class_name(feature, class_id)
+        return values or {1: '滑坡'}
 
     def _class_name(self, class_id):
         if class_id == 0:
@@ -2922,7 +3087,9 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
             QColor(250, 190, 190),
             QColor(0, 128, 128),
         ]
-        return colors[class_id % len(colors)]
+        if class_id < len(colors):
+            return colors[class_id]
+        return QColor.fromHsv((class_id * 137) % 360, 190, 220)
 
     def _safe_int(self, value, default):
         try:
@@ -3039,6 +3206,10 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
 
     @refresh_workflow
     def _on_ai_start(self):
+        if getattr(self, "_workflow_ui", None):
+            if self._workflow_ui.sam3.busy:
+                return
+            self._workflow_ui.sam3.release()
         image_path = self._input_path or self._resolve_input_path()
         message = self._ai_controller.startable(self._draft_session, image_path)
         if message:
