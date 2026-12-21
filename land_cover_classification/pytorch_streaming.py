@@ -445,6 +445,25 @@ def _fill_dem_window(destination):
     return destination.astype("float32", copy=False), filled
 
 
+def _capture_invalidated(error):
+    """兼容带 CUDA 错误码的异常和只提供错误名称的旧版 PyTorch。"""
+    return (getattr(error, "error_code", None) == 901
+            or "cudaErrorStreamCaptureInvalidated" in str(error))
+
+
+def _check_cuda_after_capture(device):
+    """图捕获失效后，先确认当前流可正常执行，再交回常规推理。"""
+    import torch
+
+    # 部分运行时会在下一个核函数启动时再次报告 901，单独同步不能检出。
+    try:
+        torch.ones(1, device=device).item()
+    except RuntimeError as exc:
+        if not _capture_invalidated(exc):
+            raise
+        torch.ones(1, device=device).item()
+
+
 class _WindowPredictor:
     """固定尺寸 CUDA 输入复用校验过的计算图，CPU 与短任务直接前向。"""
 
@@ -481,6 +500,11 @@ class _WindowPredictor:
                 stack.enter_context(torch.cuda.stream(self.stream))
             except (RuntimeError, TypeError):
                 self._disable_graph()
+
+    @property
+    def can_pin_memory(self):
+        """首次捕获结束前，预取线程只准备普通 CPU 内存，避免并发调用 CUDA。"""
+        return not self.capture or self.graph is not None
 
     def save_graph(self):
         """仅保存一份成功验证的计算图，清空输入输出并等到写入完成。"""
@@ -520,9 +544,11 @@ class _WindowPredictor:
         try:
             if self.graph is None:
                 self.buffers = tuple(t.clone() for t in inputs)
-                self.graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(self.graph, stream=torch.cuda.current_stream(self.device)):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=torch.cuda.current_stream(self.device)):
                     self.output = self._forward(self.buffers)
+                # 退出捕获上下文后才允许预取线程分配页锁定内存。
+                self.graph = graph
             else:
                 if len(self.buffers) != len(inputs):
                     self._disable_graph()
@@ -537,8 +563,10 @@ class _WindowPredictor:
                 self._disable_graph()
                 return reference
             return self.output
-        except (RuntimeError, TypeError):
+        except (RuntimeError, TypeError) as exc:
             # 部分第三方模型含主机同步算子，或当前驱动不支持图捕获。
+            if self.graph is None and _capture_invalidated(exc):
+                _check_cuda_after_capture(self.device)
             self._disable_graph()
             return reference if reference is not None else self._forward(inputs)
 
@@ -725,7 +753,7 @@ def _write_probability_raster(params, bundle, model, device_cfg, probability_pat
             dem_stack = _prepare_dem_stack(
                 factors, bundle, factor_cfg, image.shape[1:], valid_mask=dem_valid, use_dem=use_dem)
             inputs = _host_inputs(_pad_tile(image, plan.tile_size), _pad_tile(dem_stack, plan.tile_size),
-                                  predictor.dual, pin=workers > 1)
+                                  predictor.dual, pin=workers > 1 and predictor.can_pin_memory)
             return expanded, roi_count, core_valid, core_filled, inputs
 
         with rasterio.open(probability_path, "w", **profile) as probability_dst, \
