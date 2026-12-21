@@ -159,11 +159,51 @@ def _write_debug_snapshot(path):
         pass
 
 
-def main(argv=None):
+class ModelCache:
+    """供串行推理子进程复用一个模型，任何构建资产变化都重新加载。"""
+
+    def __init__(self):
+        self.key = self.model = None
+        self.graph_cache = {}
+
+    @staticmethod
+    def _key(bundle, device):
+        paths = ["manifest.json", "arch.py", "dem_factors.py", "preprocess.json",
+                 "postprocess.json", bundle.manifest.get("weights") or "weights.pt"]
+        stamps = []
+        for name in paths:
+            path = os.path.join(bundle.path, name)
+            try:
+                info = os.stat(path)
+            except FileNotFoundError:
+                if name != "preprocess.json":
+                    raise
+                stamps.append(None)
+            else:
+                stamps.append((path, info.st_ino, info.st_size, info.st_mtime_ns))
+        return str(device["device"]), stamps
+
+    def __call__(self, bundle, device):
+        from land_cover_classification.pytorch_inference_core import build_model
+
+        key = self._key(bundle, device)
+        if self.model is None or key != self.key:
+            # 在创建新模型前先释放旧模型，避免两份权重同时占用显存。
+            self.graph_cache.clear()
+            self.model = self.key = None
+            model = build_model(bundle, device)
+            if key != self._key(bundle, device):
+                raise RuntimeError("模型文件在加载期间发生变化，请重新推理。")
+            self.model, self.key = model, key
+        return self.model
+
+
+def main(argv=None, *, model_loader=None):
     _configure_process_io()
     parser = argparse.ArgumentParser()
     parser.add_argument("--params", required=True)
     parser.add_argument("--debug-env")
+    parser.add_argument("--keep-alive", action="store_true")
     args = parser.parse_args(argv)
 
     _ensure_import_path()
@@ -174,11 +214,23 @@ def main(argv=None):
             run_inference_from_file,
         )
 
-        _emit("progress", value=0, stage="start")
-        result = run_inference_from_file(args.params, progress_callback=_progress)
-        _emit("progress", value=100, stage="done")
-        _emit("done", **result)
-        return 0
+        if args.keep_alive:
+            model_loader = ModelCache()
+        params = args.params
+        while True:
+            _emit("progress", value=0, stage="start")
+            result = run_inference_from_file(
+                params, progress_callback=_progress, model_loader=model_loader)
+            _emit("progress", value=100, stage="done")
+            _emit("done", **result)
+            if not args.keep_alive:
+                return 0
+            # 只接收本地 QGIS 传入的下一份参数文件，关闭管道即结束。
+            del result
+            line = sys.stdin.buffer.readline()
+            if not line:
+                return 0
+            params = json.loads(line.decode("utf-8"))["params"]
     except BaseException as exc:  # noqa: BLE001 - 子进程边界需要兜底。
         _emit(
             "error",

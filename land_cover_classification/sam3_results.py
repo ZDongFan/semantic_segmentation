@@ -163,13 +163,13 @@ class Results:
             if not d._ensure_draft_session():
                 raise ValueError('未能准备当前影像的草稿。')
             generation = d._draft_composer.append_classified(session, objects)
-        self._publish_generation(generation)
+        self._publish_generation(generation, background_recovery=isinstance(objects, (list, tuple)) and len(objects) == 1)
 
-    def _publish_generation(self, generation, allow_empty=False):
+    def _publish_generation(self, generation, allow_empty=False, background_recovery=False):
         from .recovery import validate_source
         if not validate_source(self.panel, generation) and not allow_empty:
             raise ValueError('写入结果为空，已保留原草稿。')
-        layer = self.d._publish_draft_generation(generation)
+        layer = self.d._publish_draft_generation(generation, background_recovery=background_recovery)
         layer.removeSelection()
         self.d._invalidate_fusion_undo()
 

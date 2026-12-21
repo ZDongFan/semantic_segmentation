@@ -106,9 +106,6 @@ class WorkflowUi(QObject):
         self.reset_parameters = QtWidgets.QPushButton("恢复当前模型默认参数", d)
         self.reset_parameters.clicked.connect(d._on_model_changed)
         d.modelLayout.addWidget(self.reset_parameters)
-        self.runtime_button = QtWidgets.QPushButton("运行环境", d)
-        self.runtime_button.clicked.connect(d._show_runtime_installer)
-        d.modelLayout.addWidget(self.runtime_button)
         for widget in (d.modelRootLabel, d.modelRootEdit, d.browseModelRootBtn,
                        d.refreshModelsBtn, d.modelStatusLabel):
             widget.show()
@@ -211,6 +208,7 @@ class WorkflowUi(QObject):
         if draft:
             modified = layer.isModified()
             state = ("编辑尚未提交" if modified else
+                     "草稿已更新，正在写入自动恢复快照" if p._pending_recovery else
                      "保存失败，工作文件已保留" if p._save_error else
                      "当前草稿已本地保存" if p.is_saved else "当前草稿待保存")
         self.summary.setText("项目：{}\n影像：{}\n{} · {}".format(project_name, image_name, dem, state))

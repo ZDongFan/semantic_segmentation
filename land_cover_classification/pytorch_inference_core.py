@@ -415,7 +415,8 @@ def build_model(bundle, device_cfg):
     if not hasattr(bundle.arch_module, "build_model"):
         raise AttributeError("bundle 的 arch.py 缺少 build_model(cfg)")
     model = bundle.arch_module.build_model(_model_config(bundle))
-    checkpoint = torch.load(_weights_path(bundle), map_location=device_cfg["device"])
+    # 模型在 CPU 构建，先在同一设备加载权重，再一次性移到推理设备。
+    checkpoint = torch.load(_weights_path(bundle), map_location="cpu")
     state_dict = _strip_module_prefix(_state_dict_from_checkpoint(checkpoint))
     strict = bool(bundle.manifest.get("strict_load", True))
     model.load_state_dict(state_dict, strict=strict)
@@ -427,12 +428,13 @@ def build_model(bundle, device_cfg):
 def _normalize_image(image, preprocess):
     import numpy as np
 
-    arr = image.astype("float32", copy=False)
+    # 窗口独占一份归一化缓冲，避免反复分配，也不改写调用方的浮点影像。
+    arr = image.astype("float32", copy=True)
     scale = preprocess.get("scale")
     if scale is None:
         scale = 255.0 if arr.size and np.nanmax(arr) > 2.0 else 1.0
     if scale:
-        arr = arr / float(scale)
+        arr /= float(scale)
 
     mean = preprocess.get("mean", preprocess.get("image_mean"))
     std = preprocess.get("std", preprocess.get("image_std"))
@@ -441,7 +443,8 @@ def _normalize_image(image, preprocess):
         std_arr = np.asarray(std, dtype="float32").reshape(-1, 1, 1)
         std_arr = np.where(std_arr == 0, 1.0, std_arr)
         if mean_arr.shape[0] == arr.shape[0]:
-            arr = (arr - mean_arr) / std_arr
+            arr -= mean_arr
+            arr /= std_arr
     return arr
 
 
@@ -734,7 +737,9 @@ def _normalize_dem_stack(dem_stack, preprocess):
         std_arr = np.asarray(std, dtype="float32").reshape(-1, 1, 1)
         std_arr = np.where(std_arr == 0, 1.0, std_arr)
         if mean_arr.shape[0] == arr.shape[0]:
-            arr = (arr - mean_arr) / std_arr
+            # 输入来自 np.stack，原始因子仍由调用方持有。
+            arr -= mean_arr
+            arr /= std_arr
     return arr
 
 
@@ -746,7 +751,7 @@ def _apply_active_dem_channels(dem_stack, names, preprocess):
         return dem_stack
 
     active_names = {str(name) for name in active}
-    arr = np.asarray(dem_stack, dtype="float32").copy()
+    arr = np.asarray(dem_stack, dtype="float32")
     for idx, name in enumerate(names):
         if str(name) not in active_names:
             arr[idx] = 0.0
@@ -777,12 +782,15 @@ def _prepare_dem_stack(factors, bundle, factor_cfg, shape, valid_mask=None,
         dem_stack = _normalize_dem_stack(dem_stack, bundle.preprocess)
         dem_stack = _apply_active_dem_channels(
             dem_stack, names[:channel_count], bundle.preprocess)
-        dem_stack = np.nan_to_num(dem_stack, nan=0.0, posinf=0.0, neginf=0.0)
+        finite = np.isfinite(dem_stack)
+        if not finite.all():
+            dem_stack[~finite] = 0.0
     if valid_mask is not None:
         valid = np.asarray(valid_mask, dtype=bool)
         if valid.shape != (height, width):
             raise ValueError("DEM 有效掩膜尺寸与影像不一致。")
-        dem_stack = np.where(valid[None, ...], dem_stack, 0.0)
+        if factors is not None and not valid.all():
+            np.copyto(dem_stack, 0.0, where=~valid[None, ...])
     return dem_stack.astype("float32", copy=False)
 
 
@@ -790,11 +798,11 @@ def _build_model_inputs(image_tile, dem_tile, use_dual_inputs, device):
     import numpy as np
     import torch
 
-    image_tensor = torch.from_numpy(image_tile[None, ...]).to(device)
     if use_dual_inputs:
+        image_tensor = torch.from_numpy(image_tile[None, ...]).to(device)
         dem_tensor = torch.from_numpy(dem_tile[None, ...]).to(device)
         return image_tensor, dem_tensor
-    stacked = np.concatenate([image_tile, dem_tile], axis=0)
+    stacked = np.concatenate([image_tile, dem_tile], axis=0) if dem_tile.shape[0] else image_tile
     return (torch.from_numpy(stacked[None, ...]).to(device),)
 
 
@@ -1355,15 +1363,16 @@ def _runtime_metadata(config, image_transform, image_crs_unit, dem_info):
     }
 
 
-def run_inference(params, progress_callback=None):
+def run_inference(params, progress_callback=None, *, model_loader=None):
     """执行完整 PyTorch 推理流程；生产路径始终使用窗口化流式实现。"""
     from land_cover_classification.pytorch_streaming import run_streaming_inference
 
-    return run_streaming_inference(params, progress_callback=progress_callback)
+    return run_streaming_inference(
+        params, progress_callback=progress_callback, model_loader=model_loader)
 
-def run_inference_from_file(params_path, progress_callback=None):
+def run_inference_from_file(params_path, progress_callback=None, *, model_loader=None):
     """从 JSON 参数文件读取配置并执行推理。"""
     with open(params_path, "r", encoding="utf-8-sig") as handle:
         params = json.load(handle)
     with tempfile.TemporaryDirectory(prefix="lcc_pytorch_"):
-        return run_inference(params, progress_callback=progress_callback)
+        return run_inference(params, progress_callback=progress_callback, model_loader=model_loader)

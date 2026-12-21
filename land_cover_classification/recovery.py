@@ -2,16 +2,15 @@
 
 import uuid
 
-from qgis.core import QgsVectorLayer, QgsRasterLayer, QgsWkbTypes
+from qgis.core import QgsRasterLayer, QgsWkbTypes
 
-from .draft_session import DraftClasses, LANDSLIDE_CLASS_ID, layer_uri
+from .draft_session import DraftClasses, LANDSLIDE_CLASS_ID, validated_draft_layer
 from .local_project import snapshot_gpkg
 
 
 def validate_source(panel, source, image=None):
     """逐要素校验 CRS、边界、分类、来源、唯一标识及几何。"""
-    panel.dialog._validate_draft_generation(source)
-    layer = QgsVectorLayer(layer_uri(source), '恢复检查', 'ogr')
+    layer = validated_draft_layer(source)
     reference = QgsRasterLayer((image or panel.image)['image_path'], '恢复影像')
     if not reference.isValid() or layer.crs() != reference.crs() or not layer.crs().isValid():
         raise ValueError('恢复草稿与当前影像的 CRS 不一致。')
@@ -39,6 +38,7 @@ def validate_source(panel, source, image=None):
 def restore_source(panel, snapshot_id):
     """保留恢复前快照引用后发布新 generation，失败不破坏当前草稿。"""
     panel._check_idle()
+    panel.finish_recovery()
     panel.export_context()
     source = panel.store.snapshot(panel.image['id'], snapshot_id)
     validate_source(panel, source)

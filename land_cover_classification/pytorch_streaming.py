@@ -6,7 +6,10 @@ import math
 import os
 import sqlite3
 import tempfile
+from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
+from threading import Lock
 
 
 DEFAULT_BLOCK_SIZE = 512
@@ -180,6 +183,28 @@ def _windows_in_window(bounds_window, block_size):
             )
 
 
+def _postprocess_window(width, height, roi):
+    """将 ROI 向外扩一圈背景并对齐全图分块，保持填孔边界和前景编号。"""
+    from rasterio.windows import Window
+
+    if roi is None:
+        return None
+    size = DEFAULT_BLOCK_SIZE
+    left = max(0, (int(roi.col_off) - 1) // size * size)
+    top = max(0, (int(roi.row_off) - 1) // size * size)
+    right = min(width, (int(roi.col_off + roi.width) // size + 1) * size)
+    bottom = min(height, (int(roi.row_off + roi.height) // size + 1) * size)
+    return Window(left, top, right - left, bottom - top)
+
+
+def _postprocess_blocks(src, bounds):
+    if bounds is None:
+        return (_window_count(src.width, src.height, DEFAULT_BLOCK_SIZE),
+                _windows(src.width, src.height, DEFAULT_BLOCK_SIZE))
+    return (_window_count(bounds.width, bounds.height, DEFAULT_BLOCK_SIZE),
+            _windows_in_window(bounds, DEFAULT_BLOCK_SIZE))
+
+
 def _roi_pixel_window(image_src, roi):
     """把输入影像 CRS 下的 ROI 转为裁剪后的整像素窗口。"""
     if not roi:
@@ -280,14 +305,57 @@ def _crop_to_core(array, expanded, core):
     return array[..., row:row + int(core.height), col:col + int(core.width)]
 
 
-def _output_profile(source_profile, dtype, count=1, nodata=0):
+def _output_profile(source_profile, dtype, count=1, nodata=0, sparse=False):
     from land_cover_classification.pytorch_inference_core import (
         build_geotiff_profile,
     )
 
-    return build_geotiff_profile(
+    profile = build_geotiff_profile(
         source_profile, dtype, count=count, nodata=nodata,
         preferred_block_size=DEFAULT_BLOCK_SIZE)
+    if sparse:
+        # 仅内部 ROI 栅格使用稀疏块。未分配块由 GTiff 按显式 NoData 读取。
+        profile["sparse_ok"] = True
+    elif profile["width"] * profile["height"] >= 2048 ** 2 and "GDAL_NUM_THREADS" not in os.environ:
+        # 大图保留原有分块和无损压缩，只让 GTiff 并行压缩已完成的块。
+        threads = min(4, (os.cpu_count() or 1) // 2)
+        if threads > 1:
+            profile["num_threads"] = threads
+    return profile
+
+
+@lru_cache(maxsize=1)
+def _supports_zstd():
+    """按当前 GTiff 驱动实测一次无损读写，不能仅根据 GDAL 版本判断。"""
+    import numpy as np
+    from rasterio.errors import RasterioError
+    from rasterio.io import MemoryFile
+    from rasterio.transform import from_origin
+    from rasterio.windows import Window
+
+    grid = dict(width=16, height=16, transform=from_origin(10, 10, 1, 1))
+    profile = _output_profile(grid, "float32")
+    profile.update(compress="zstd", zstd_level=1)
+    sample = np.arange(256, dtype="float32").reshape(16, 16)
+    window = Window(0, 0, 16, 16)
+    try:
+        with MemoryFile() as file:
+            with file.open(**profile) as dst:
+                dst.write(sample, 1, window=window)
+            with file.open() as src:
+                return (src.profile.get("compress") == "zstd"
+                        and np.array_equal(src.read(1, window=window), sample))
+    except (RasterioError, OSError, ValueError, RuntimeError):
+        return False
+
+
+def _scratch_profile(source, dtype, nodata, sparse):
+    """仅优化大图的临时磁盘流，交付类别栅格仍使用统一 LZW profile。"""
+    profile = _output_profile(source, dtype, nodata=nodata, sparse=sparse)
+    if (not sparse and profile["width"] * profile["height"] >= 2048 ** 2
+            and _supports_zstd()):
+        profile.update(compress="zstd", zstd_level=1)
+    return profile
 
 
 def _align_dem_window(dem_src, dst_crs, dst_transform, height, width):
@@ -304,6 +372,20 @@ def _align_dem_window(dem_src, dst_crs, dst_transform, height, width):
         raise ValueError("DEM 缺少 CRS，无法与输入影像对齐。")
     if dst_crs is None:
         raise ValueError("输入影像缺少 CRS，无法对齐 DEM。")
+    # 只有坐标系、像元尺度和窗口仿射变换完全相同才走直读。
+    # 半像素偏移、边缘部分覆盖及异 CRS 仍经原有双线性重投影。
+    source_grid = dem_src.transform
+    if (dem_src.crs == dst_crs and source_grid.b == source_grid.d == 0
+            and source_grid.a == dst_transform.a and source_grid.e == dst_transform.e
+            and source_grid.a > 0 and source_grid.e < 0):
+        col = round((dst_transform.c - source_grid.c) / source_grid.a)
+        row = round((dst_transform.f - source_grid.f) / source_grid.e)
+        aligned = Window(col, row, width, height)
+        if (col >= 0 and row >= 0 and col + width <= dem_src.width
+                and row + height <= dem_src.height
+                and dem_src.window_transform(aligned) == dst_transform):
+            values = dem_src.read(1, window=aligned, masked=True)
+            return _fill_dem_window(values.astype("float32", copy=False).filled(np.nan))
     destination = np.full((height, width), np.nan, dtype="float32")
     left = float(dst_transform.c)
     top = float(dst_transform.f)
@@ -345,8 +427,15 @@ def _align_dem_window(dem_src, dst_crs, dst_transform, height, width):
         dst_nodata=np.nan,
         resampling=Resampling.bilinear,
     )
+    return _fill_dem_window(destination)
+
+
+def _fill_dem_window(destination):
+    import numpy as np
+
     filled = ~np.isfinite(destination)
     if filled.all():
+        destination.fill(np.nan)
         return destination, filled
     if filled.any():
         from scipy import ndimage
@@ -356,64 +445,171 @@ def _align_dem_window(dem_src, dst_crs, dst_transform, height, width):
     return destination.astype("float32", copy=False), filled
 
 
-def _predict_probability(model, image, factors, bundle, device_cfg, tile_size,
-                         dem_valid_mask=None):
-    import torch
-    from land_cover_classification.pytorch_inference_core import (
-        _amp_autocast,
-        _build_model_inputs,
-        _extract_logits,
-        _factor_config,
-        _forward_model,
-        _pad_tile,
-        _prepare_dem_stack,
-        _model_uses_dem,
-        _use_dual_inputs,
-    )
+class _WindowPredictor:
+    """固定尺寸 CUDA 输入复用校验过的计算图，CPU 与短任务直接前向。"""
 
-    factor_cfg = _factor_config(bundle)
-    use_dual_inputs = _use_dual_inputs(model, bundle)
-    use_dem = _model_uses_dem(model, bundle)
-    dem_stack = _prepare_dem_stack(
-        factors, bundle, factor_cfg, image.shape[1:],
-        valid_mask=dem_valid_mask, use_dem=use_dem)
-    original_height, original_width = image.shape[1:]
-    image = _pad_tile(image.astype("float32", copy=False), tile_size)
-    dem_stack = _pad_tile(dem_stack, tile_size)
-    inputs = _build_model_inputs(
-        image, dem_stack, use_dual_inputs, device_cfg["device"])
-    if device_cfg["use_amp"]:
-        with _amp_autocast(torch):
-            logits = _forward_model(model, inputs)
-    else:
-        logits = _extract_logits(_forward_model(model, inputs))
-    probabilities = torch.softmax(logits, dim=1)
-    class_id = int(bundle.landslide_class_id)
-    if class_id >= probabilities.shape[1]:
-        raise ValueError("landslide_class_id 超出模型输出通道数。")
-    return probabilities[
-        0, class_id, :original_height, :original_width
-    ].detach().cpu().numpy().astype("float32")
+    def __init__(self, model, bundle, device_cfg, plan, stack, graph_cache=None):
+        import torch
+        from land_cover_classification.pytorch_inference_core import _use_dual_inputs
+
+        self.model = model
+        self.device = device_cfg["device"]
+        self.use_amp = device_cfg["use_amp"]
+        self.dual = _use_dual_inputs(model, bundle)
+        self.class_id = int(bundle.landslide_class_id)
+        self.graph = None
+        self.cache = graph_cache if plan.tile_size <= 512 else None
+        self.key = (id(model), str(self.device), plan.tile_size, self.class_id, self.dual)
+        self.calls = 0
+        self.capture = (plan.block_count >= 12 and self.use_amp
+                        and getattr(self.device, "type", None) == "cuda"
+                        and os.environ.get("LCC_CUDA_GRAPHS", "1") != "0"
+                        and hasattr(torch.cuda, "CUDAGraph") and hasattr(torch.cuda, "graph"))
+        if self.capture:
+            saved = None
+            if self.cache is not None:
+                saved = self.cache.pop(self.key, None)
+                self.cache.clear()
+            if saved is not None:
+                self.graph, self.buffers, self.output, self.stream = saved
+                # 每次换景都用首个有效窗口与常规前向重新逐值比较。
+                self.calls = 4
+            try:
+                if saved is None:
+                    self.stream = torch.cuda.Stream(device=self.device)
+                self.stream.wait_stream(torch.cuda.current_stream(self.device))
+                stack.enter_context(torch.cuda.stream(self.stream))
+            except (RuntimeError, TypeError):
+                self._disable_graph()
+
+    def save_graph(self):
+        """仅保存一份成功验证的计算图，清空输入输出并等到写入完成。"""
+        if self.cache is None or self.graph is None or self.calls < 5:
+            return
+        for item in self.buffers:
+            item.zero_()
+        self.output.zero_()
+        self.stream.synchronize()
+        self.cache[self.key] = self.graph, self.buffers, self.output, self.stream
+
+    def _forward(self, inputs):
+        import torch
+        from land_cover_classification.pytorch_inference_core import _amp_autocast, _forward_model
+
+        if self.use_amp:
+            with _amp_autocast(torch):
+                logits = _forward_model(self.model, inputs)
+        else:
+            logits = _forward_model(self.model, inputs)
+        if self.class_id >= logits.shape[1]:
+            raise ValueError("landslide_class_id 超出模型输出通道数。")
+        return torch.softmax(logits, dim=1)[0, self.class_id]
+
+    def _disable_graph(self):
+        self.capture = False
+        self.graph = self.buffers = self.output = None
+
+    def __call__(self, inputs):
+        import torch
+
+        self.calls += 1
+        if not self.capture or self.calls <= 3:
+            return self._forward(inputs)
+        # 前三个真实窗口用于预热。捕获及随后换入新窗口时，均逐值核验。
+        reference = self._forward(inputs) if self.calls <= 5 else None
+        try:
+            if self.graph is None:
+                self.buffers = tuple(t.clone() for t in inputs)
+                self.graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.graph, stream=torch.cuda.current_stream(self.device)):
+                    self.output = self._forward(self.buffers)
+            else:
+                if len(self.buffers) != len(inputs):
+                    self._disable_graph()
+                    return reference if reference is not None else self._forward(inputs)
+                for buffer, tensor in zip(self.buffers, inputs):
+                    if buffer.shape != tensor.shape or buffer.dtype != tensor.dtype:
+                        self._disable_graph()
+                        return reference if reference is not None else self._forward(inputs)
+                    buffer.copy_(tensor)
+            self.graph.replay()
+            if reference is not None and not torch.equal(reference, self.output):
+                self._disable_graph()
+                return reference
+            return self.output
+        except (RuntimeError, TypeError):
+            # 部分第三方模型含主机同步算子，或当前驱动不支持图捕获。
+            self._disable_graph()
+            return reference if reference is not None else self._forward(inputs)
+
+
+def _host_inputs(image, dem_stack, dual, pin):
+    """在预处理线程拼好输入，页锁定内存不可用时沿用普通 CPU 缓冲。"""
+    from land_cover_classification.pytorch_inference_core import _build_model_inputs
+
+    inputs = _build_model_inputs(image, dem_stack, dual, "cpu")
+    if pin:
+        try:
+            return tuple(item.pin_memory() for item in inputs)
+        except RuntimeError:
+            pass
+    return inputs
+
+
+def _predict_probability(predictor, host_inputs, expanded, core):
+    inputs = tuple(item.to(predictor.device, non_blocking=True) for item in host_inputs)
+    probability = _crop_to_core(predictor(inputs), expanded, core)
+    return probability.detach().cpu().numpy().astype("float32")
+
+
+def _window_workers(plan, device, band_count):
+    """只对常规尺寸 CUDA 输入并行准备窗口，大块或多波段输入限制额外内存。"""
+    if getattr(device, "type", None) != "cuda" or plan.block_count <= 1 or plan.tile_size > 1024:
+        return 0
+    limit = 1
+    if plan.tile_size <= 512 and band_count <= 4 and plan.block_count >= 12:
+        limit = min(3, max(1, (os.cpu_count() or 1) // 4))
+    setting = os.environ.get("LCC_WINDOW_WORKERS")
+    return min(limit, int(setting)) if setting in ("0", "1", "2", "3") else limit
+
+
+def _prepared_windows(windows, prepare, executor, ahead=1):
+    """保持输入顺序，消费当前块时最多提前准备 ahead 个块，避免一次提交整景。"""
+    if executor is None:
+        for window in windows:
+            yield window, prepare(window)
+        return
+    pending = deque()
+    for window in windows:
+        pending.append((window, executor.submit(prepare, window)))
+        if len(pending) > ahead:
+            previous, item = pending.popleft()
+            yield previous, item.result()
+    while pending:
+        previous, item = pending.popleft()
+        yield previous, item.result()
 
 
 def _initialize_roi_outputs(
-        probability_dst, dem_filled_dst, valid_data_dst, width, height):
+        probability_dst, dem_filled_dst, valid_data_dst, width, height, bounds=None):
     """以有界磁盘块显式初始化 ROI 外的输出值。"""
     import numpy as np
 
-    for window in _windows(width, height, DEFAULT_BLOCK_SIZE):
-        shape = (int(window.height), int(window.width))
-        probability_dst.write(
-            np.full(shape, np.nan, dtype="float32"), 1, window=window)
-        dem_filled_dst.write(
-            np.zeros(shape, dtype="uint8"), 1, window=window)
-        valid_data_dst.write(
-            np.zeros(shape, dtype="uint8"), 1, window=window)
+    windows = (_windows_in_window(bounds, DEFAULT_BLOCK_SIZE) if bounds is not None
+               else _windows(width, height, DEFAULT_BLOCK_SIZE))
+    shape = (min(height, DEFAULT_BLOCK_SIZE), min(width, DEFAULT_BLOCK_SIZE))
+    invalid = np.zeros(shape, dtype="uint8")
+    nodata = np.full(shape, np.nan, dtype="float32")
+    for window in windows:
+        h, w = int(window.height), int(window.width)
+        probability_dst.write(nodata[:h, :w], 1, window=window)
+        dem_filled_dst.write(invalid[:h, :w], 1, window=window)
+        valid_data_dst.write(invalid[:h, :w], 1, window=window)
 
 
 def _write_probability_raster(params, bundle, model, device_cfg, probability_path,
                               dem_filled_path, valid_data_path,
-                              progress_callback=None):
+                              progress_callback=None, graph_cache=None):
     import contextlib
     import numpy as np
     import rasterio
@@ -422,10 +618,11 @@ def _write_probability_raster(params, bundle, model, device_cfg, probability_pat
     from land_cover_classification.pytorch_inference_core import (
         _crs_unit as core_crs_unit,
         _factor_config,
-        _factors_to_dict,
         _model_uses_dem,
         _merge_postprocess_config,
         _normalize_image,
+        _pad_tile,
+        _prepare_dem_stack,
         compute_dem_factors,
         resolve_image_bands,
         resolve_sam_rgb_bands,
@@ -470,94 +667,103 @@ def _write_probability_raster(params, bundle, model, device_cfg, probability_pat
         plan = build_window_plan(
             int(inference_window.width), int(inference_window.height),
             tile_size, overlap, factor_radius)
-        profile = _output_profile(image_src.profile, "float32", nodata=np.nan)
-        mask_profile = _output_profile(image_src.profile, "uint8", nodata=0)
+        profile = _scratch_profile(image_src.profile, "float32", nodata=np.nan, sparse=roi_window is not None)
+        mask_profile = _scratch_profile(image_src.profile, "uint8", nodata=0, sparse=roi_window is not None)
         valid_pixel_count = 0
         dem_valid_pixel_count = 0
         fallback_pixel_count = 0
         roi_valid_pixel_count = 0
         skipped_core_count = 0
+        use_dem = _model_uses_dem(model, bundle)
+        factor_cfg = _factor_config(bundle)
+        unit = core_crs_unit(image_src.crs)
+        predictor = _WindowPredictor(model, bundle, device_cfg, plan, stack, graph_cache)
+        workers = _window_workers(plan, device_cfg["device"], len(image_bands))
+        executor = None
+        if workers:
+            from concurrent.futures import ThreadPoolExecutor
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+        # 同一个 GDAL 句柄不能并发访问，锁外只处理当前窗口的独立数组。
+        image_lock, dem_lock = Lock(), Lock()
+        grid, crs = image_src.transform, image_src.crs
+        width, height = image_src.width, image_src.height
+
+        def prepare(core):
+            core_mask = None
+            if polygon_geometry:
+                from rasterio.features import geometry_mask
+                core_mask = geometry_mask(
+                    [polygon_geometry], out_shape=(int(core.height), int(core.width)),
+                    transform=window_transform(core, grid),
+                    invert=True, all_touched=False)
+                if not core_mask.any():
+                    return None
+            expanded = _expand_window(core, plan.halo, width, height)
+            with image_lock:
+                masked = image_src.read(indexes=image_bands, window=expanded, masked=True)
+            valid = ~np.ma.getmaskarray(masked).any(axis=0)
+            core_valid = _crop_to_core(valid, expanded, core)
+            if core_mask is not None:
+                core_valid &= core_mask
+            roi_count = int(np.count_nonzero(core_mask)) if core_mask is not None else 0
+            if not core_valid.any():
+                return expanded, roi_count, core_valid, core_valid, None
+
+            image = _normalize_image(np.asarray(masked.filled(0)), bundle.preprocess)
+            factors = dem_valid = None
+            if dem_src is not None:
+                transform = window_transform(expanded, grid)
+                with dem_lock:
+                    dem, filled = _align_dem_window(
+                        dem_src, crs, transform, int(expanded.height), int(expanded.width))
+                dem_valid = ~filled
+                core_filled = _crop_to_core(filled, expanded, core) & core_valid
+                if use_dem and dem_valid.any():
+                    factors = compute_dem_factors(bundle, dem, transform, config, unit)
+            else:
+                core_filled = core_valid
+            dem_stack = _prepare_dem_stack(
+                factors, bundle, factor_cfg, image.shape[1:], valid_mask=dem_valid, use_dem=use_dem)
+            inputs = _host_inputs(_pad_tile(image, plan.tile_size), _pad_tile(dem_stack, plan.tile_size),
+                                  predictor.dual, pin=workers > 1)
+            return expanded, roi_count, core_valid, core_filled, inputs
+
         with rasterio.open(probability_path, "w", **profile) as probability_dst, \
                 rasterio.open(dem_filled_path, "w", **mask_profile) as dem_filled_dst, \
                 rasterio.open(valid_data_path, "w", **mask_profile) as valid_data_dst:
             if roi_window is not None:
                 _initialize_roi_outputs(
                     probability_dst, dem_filled_dst, valid_data_dst,
-                    image_src.width, image_src.height)
-            done = 0
-            dem_stage_reported = False
+                    image_src.width, image_src.height,
+                    _postprocess_window(image_src.width, image_src.height, roi_window))
+            if progress_callback is not None:
+                progress_callback("dem", 1, 1, status=(
+                    "未选择 DEM，使用中性输入" if dem_src is None else "正在对齐 DEM"))
+            windows = _windows_in_window(inference_window, plan.core_size)
             with torch.no_grad():
-                for core in _windows_in_window(
-                        inference_window, plan.core_size):
-                    core_polygon_mask = None
-                    if polygon_geometry:
-                        from rasterio.features import geometry_mask
-                        core_polygon_mask = geometry_mask([polygon_geometry], out_shape=(int(core.height), int(core.width)), transform=window_transform(core, image_src.transform), invert=True, all_touched=False)
-                        roi_valid_pixel_count += int(core_polygon_mask.sum())
-                        if not core_polygon_mask.any():
-                            skipped_core_count += 1
-                            done += 1
-                            if progress_callback is not None:
-                                progress_callback("predict", done, plan.block_count)
-                            continue
-                    expanded = _expand_window(core, plan.halo, image_src.width, image_src.height)
-                    image_masked = image_src.read(
-                        indexes=image_bands, window=expanded, masked=True)
-                    valid = ~np.any(np.ma.getmaskarray(image_masked), axis=0)
-                    image = np.asarray(image_masked.filled(0))
-                    image = _normalize_image(image, bundle.preprocess)
-                    transform = window_transform(expanded, image_src.transform)
-                    if dem_src is not None:
-                        dem, filled = _align_dem_window(
-                            dem_src, image_src.crs, transform,
-                            int(expanded.height), int(expanded.width))
-                        dem_valid = ~filled
+                pending = _prepared_windows(windows, prepare, executor, workers)
+                for done, (core, prepared) in enumerate(pending, 1):
+                    if prepared is None:
+                        skipped_core_count += 1
                     else:
-                        dem = None
-                        filled = np.ones(
-                            (int(expanded.height), int(expanded.width)), dtype=bool)
-                        dem_valid = np.zeros_like(filled, dtype=bool)
-                    if not dem_stage_reported and progress_callback is not None:
-                        progress_callback(
-                            "dem", 1, 1,
-                            status=("未选择 DEM，使用中性输入"
-                                    if dem_src is None else "正在对齐 DEM"))
-                        dem_stage_reported = True
-                    factors = None
-                    model_uses_dem = (
-                        _model_uses_dem(model, bundle))
-                    rules_use_dem = any(
-                        rule_cfg.get("enabled")
-                        for rule_cfg in (config.get("rules") or {}).values())
-                    if dem_valid.any() and (model_uses_dem or rules_use_dem):
-                        raw_factors = compute_dem_factors(
-                            bundle, dem, transform, config,
-                            core_crs_unit(image_src.crs))
-                        factors = _factors_to_dict(
-                            raw_factors, _factor_config(bundle, config))
-                    probability = _predict_probability(
-                        model, image, factors, bundle, device_cfg, plan.tile_size,
-                        dem_valid_mask=dem_valid)
-                    core_probability = _crop_to_core(probability, expanded, core)
-                    core_valid = _crop_to_core(valid, expanded, core)
-                    if core_polygon_mask is not None:
-                        core_valid &= core_polygon_mask
-                    core_filled = _crop_to_core(filled, expanded, core)
-                    core_dem_valid = _crop_to_core(dem_valid, expanded, core)
-                    core_probability = np.where(
-                        core_valid, core_probability, np.nan).astype("float32")
-                    core_filled = np.asarray(core_filled, dtype=bool)
-                    core_filled &= core_valid
-                    core_dem_valid &= core_valid
-                    probability_dst.write(core_probability, 1, window=core)
-                    dem_filled_dst.write(core_filled.astype("uint8"), 1, window=core)
-                    valid_data_dst.write(core_valid.astype("uint8"), 1, window=core)
-                    valid_pixel_count += int(core_valid.sum())
-                    dem_valid_pixel_count += int(core_dem_valid.sum())
-                    fallback_pixel_count += int((core_valid & ~core_dem_valid).sum())
-                    done += 1
+                        expanded, roi_count, core_valid, core_filled, inputs = prepared
+                        roi_valid_pixel_count += roi_count
+                        if inputs is None:
+                            probability = np.full(core_valid.shape, np.nan, dtype="float32")
+                        else:
+                            probability = _predict_probability(predictor, inputs, expanded, core)
+                            probability[~core_valid] = np.nan
+                        probability_dst.write(probability, 1, window=core)
+                        dem_filled_dst.write(core_filled.view("uint8"), 1, window=core)
+                        valid_data_dst.write(core_valid.view("uint8"), 1, window=core)
+                        valid_count = int(np.count_nonzero(core_valid))
+                        fallback = int(np.count_nonzero(core_filled))
+                        valid_pixel_count += valid_count
+                        dem_valid_pixel_count += valid_count - fallback
+                        fallback_pixel_count += fallback
                     if progress_callback is not None:
                         progress_callback("predict", done, plan.block_count)
+                predictor.save_graph()
         if dem_src is None:
             dem_info = None
             mode = "not_provided"
@@ -600,33 +806,53 @@ def _write_probability_raster(params, bundle, model, device_cfg, probability_pat
         return image_src.profile.copy(), config, dem_info, plan, inference_audit, dem_usage
 
 
+def _square_morphology(size, operations):
+    """使用可分离矩形核，偶数边长时分别指定膨胀和腐蚀的中心，与 SciPy 对齐。"""
+    import cv2
+    import numpy as np
+
+    kernel = np.ones((size, size), dtype="uint8")
+
+    def apply(mask):
+        for operation in operations:
+            dilate = operation == "dilate"
+            anchor = (size - 1) // 2 if dilate else size // 2
+            mask = (cv2.dilate if dilate else cv2.erode)(
+                mask, kernel, anchor=(anchor, anchor),
+                borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        return mask
+
+    return apply
+
+
 def _stream_binary_operation(source_path, output_path, operation, halo,
-                             valid_data_path=None, progress_callback=None):
+                             valid_data_path=None, progress_callback=None, bounds=None):
     import numpy as np
     import rasterio
+    from contextlib import ExitStack
 
-    with rasterio.open(source_path) as src:
-        total_windows = _window_count(src.width, src.height, DEFAULT_BLOCK_SIZE)
-        profile = _output_profile(src.profile, "uint8", nodata=0)
-        valid_src = rasterio.open(valid_data_path) if valid_data_path else None
+    count = 0
+    with rasterio.open(source_path) as src, ExitStack() as stack:
+        total_windows, windows = _postprocess_blocks(src, bounds)
+        profile = _scratch_profile(src.profile, "uint8", nodata=0, sparse=bounds is not None)
+        valid_src = stack.enter_context(rasterio.open(valid_data_path)) if valid_data_path else None
         with rasterio.open(output_path, "w", **profile) as dst:
-            for done, core in enumerate(
-                    _windows(src.width, src.height, DEFAULT_BLOCK_SIZE), 1):
+            for done, core in enumerate(windows, 1):
                 expanded = _expand_window(core, halo, src.width, src.height)
-                mask = src.read(1, window=expanded).astype(bool)
-                processed = operation(mask)
-                core_mask = _crop_to_core(processed, expanded, core).astype(bool)
+                mask = src.read(1, window=expanded)
+                processed = operation(mask) if mask.any() else mask
+                core_mask = _crop_to_core(processed, expanded, core)
                 if valid_src is not None:
-                    core_mask &= valid_src.read(1, window=core).astype(bool)
-                dst.write(core_mask.astype("uint8"), 1, window=core)
+                    core_mask &= valid_src.read(1, window=core) != 0
+                count += int(np.count_nonzero(core_mask))
+                dst.write(core_mask, 1, window=core)
                 if progress_callback is not None:
                     progress_callback(done, total_windows)
-        if valid_src is not None:
-            valid_src.close()
+    return count
 
 
 def _threshold_probability(probability_path, mask_path, threshold,
-                           progress_callback=None):
+                           progress_callback=None, bounds=None):
     import numpy as np
     import rasterio
 
@@ -637,13 +863,13 @@ def _threshold_probability(probability_path, mask_path, threshold,
     maximum = None
     total_probability = 0.0
     with rasterio.open(probability_path) as src:
-        total_windows = _window_count(src.width, src.height, DEFAULT_BLOCK_SIZE)
-        profile = _output_profile(src.profile, "uint8", nodata=0)
+        total_windows, windows = _postprocess_blocks(src, bounds)
+        profile = _scratch_profile(src.profile, "uint8", nodata=0, sparse=bounds is not None)
         with rasterio.open(mask_path, "w", **profile) as dst:
-            for done, window in enumerate(
-                    _windows(src.width, src.height, DEFAULT_BLOCK_SIZE), 1):
+            for done, window in enumerate(windows, 1):
                 probability = src.read(1, window=window)
-                finite = probability[np.isfinite(probability)]
+                valid = np.isfinite(probability)
+                finite = probability.ravel() if valid.all() else probability[valid]
                 if finite.size:
                     minimum = float(finite.min()) if minimum is None else min(minimum, float(finite.min()))
                     maximum = float(finite.max()) if maximum is None else max(maximum, float(finite.max()))
@@ -653,9 +879,9 @@ def _threshold_probability(probability_path, mask_path, threshold,
                         PROBABILITY_HISTOGRAM_BINS - 1,
                         np.maximum(0, (finite * PROBABILITY_HISTOGRAM_BINS).astype("int32")))
                     histogram += np.bincount(indexes, minlength=PROBABILITY_HISTOGRAM_BINS)
-                mask = np.isfinite(probability) & (probability >= threshold)
-                total += int(mask.sum())
-                dst.write(mask.astype("uint8"), 1, window=window)
+                mask = valid & (probability >= threshold)
+                total += int(np.count_nonzero(mask))
+                dst.write(mask.view("uint8"), 1, window=window)
                 if progress_callback is not None:
                     progress_callback(done, total_windows)
     def percentile(percent):
@@ -713,7 +939,8 @@ def _union_pairs(disjoint, left, right):
 
 
 def _label_components_stream(mask_path, labels_path, foreground=True, connectivity=8,
-                             progress_callback=None):
+                             progress_callback=None, local_counts=None, border_labels=None,
+                             bounds=None):
     import numpy as np
     import rasterio
     from scipy import ndimage
@@ -721,38 +948,62 @@ def _label_components_stream(mask_path, labels_path, foreground=True, connectivi
 
     disjoint = _DisjointSet()
     next_id = 1
+    structure = np.ones((3, 3), dtype="uint8") if connectivity == 8 else None
     with rasterio.open(mask_path) as src:
-        total_windows = _window_count(src.width, src.height, DEFAULT_BLOCK_SIZE)
-        profile = _output_profile(src.profile, "int32", nodata=0)
+        total_windows, windows = _postprocess_blocks(src, bounds)
+        profile = _scratch_profile(src.profile, "int32", nodata=0, sparse=bounds is not None)
+        region = bounds or Window(0, 0, src.width, src.height)
+        x0, y0 = region.col_off, region.row_off
+        x1, y1 = x0 + region.width, y0 + region.height
         with rasterio.open(labels_path, "w+", **profile) as dst:
-            for done, window in enumerate(
-                    _windows(src.width, src.height, DEFAULT_BLOCK_SIZE), 1):
+            for done, window in enumerate(windows, 1):
                 values = src.read(1, window=window)
-                target = values.astype(bool) if foreground else ~values.astype(bool)
-                structure = np.ones((3, 3), dtype="uint8") if connectivity == 8 else None
-                local, count = ndimage.label(target, structure=structure)
+                target = values if foreground else (values == 0)
+                if target.any():
+                    local, count = ndimage.label(target, structure=structure)
+                else:
+                    local, count = np.zeros(target.shape, dtype="int32"), 0
                 if count:
-                    local[local > 0] += next_id - 1
+                    # 块内编号从 1 连续递增，偏移前计数无需全图大小的直方图。
+                    if local_counts is not None:
+                        local_counts.extend(np.bincount(local.ravel())[1:].tolist())
+                    if next_id > 1:
+                        np.add(local, next_id - 1, out=local, where=local != 0)
+                    if border_labels is not None:
+                        if window.row_off == y0:
+                            border_labels.update(local[0].tolist())
+                        if window.col_off == x0:
+                            border_labels.update(local[:, 0].tolist())
+                        if window.row_off + window.height == y1:
+                            border_labels.update(local[-1].tolist())
+                        if window.col_off + window.width == x1:
+                            border_labels.update(local[:, -1].tolist())
                     for value in range(next_id, next_id + count):
                         disjoint.add(value)
-                if window.col_off > 0:
+                if count and window.col_off > x0:
                     left = dst.read(1, window=Window(window.col_off - 1, window.row_off, 1, window.height))[:, 0]
                     _union_pairs(disjoint, local[:, 0], left)
                     if connectivity == 8:
                         _union_pairs(disjoint, local[1:, 0], left[:-1])
                         _union_pairs(disjoint, local[:-1, 0], left[1:])
-                if window.row_off > 0:
+                if count and window.row_off > y0:
                     top = dst.read(1, window=Window(window.col_off, window.row_off - 1, window.width, 1))[0]
                     _union_pairs(disjoint, local[0], top)
                     if connectivity == 8:
                         _union_pairs(disjoint, local[0, 1:], top[:-1])
                         _union_pairs(disjoint, local[0, :-1], top[1:])
-                if connectivity == 8 and window.col_off > 0 and window.row_off > 0:
+                if count and connectivity == 8 and window.col_off > x0 and window.row_off > y0:
                     corner = dst.read(
                         1, window=Window(window.col_off - 1, window.row_off - 1, 1, 1))[0, 0]
                     if local[0, 0] and corner:
                         disjoint.union(int(local[0, 0]), int(corner))
-                dst.write(local.astype("int32"), 1, window=window)
+                # 上一行块已写完，四块交点还需连接左下块的右上角与右上块的左下角。
+                right = window.col_off + window.width
+                if connectivity == 8 and window.row_off > y0 and right < x1 and local[0, -1]:
+                    corner = dst.read(1, window=Window(right, window.row_off - 1, 1, 1))[0, 0]
+                    if corner:
+                        disjoint.union(int(local[0, -1]), int(corner))
+                dst.write(local, 1, window=window)
                 next_id += count
                 if progress_callback is not None:
                     progress_callback(done, total_windows)
@@ -760,115 +1011,79 @@ def _label_components_stream(mask_path, labels_path, foreground=True, connectivi
     return roots
 
 
-def _map_roots(labels, roots):
+def _root_lookup(roots, decisions=None):
+    """原始标签连续编号，先按组件建表，每个窗口只做一次索引。"""
     import numpy as np
 
-    unique, inverse = np.unique(labels, return_inverse=True)
-    mapped = np.asarray(
-        [0 if value == 0 else roots[int(value)] for value in unique],
-        dtype=labels.dtype,
-    )
-    return mapped[inverse].reshape(labels.shape)
+    lookup = np.zeros(len(roots) + 1, dtype="int32" if decisions is None else "uint8")
+    for label, root in roots.items():
+        lookup[label] = root if decisions is None else decisions[root]
+    return lookup
 
 
-def _component_counts(labels_path, roots, progress_callback=None):
-    import numpy as np
-    import rasterio
-
+def _sum_components(local_counts, roots):
     counts = {}
-    border = set()
-    with rasterio.open(labels_path) as src:
-        total_windows = _window_count(src.width, src.height, DEFAULT_BLOCK_SIZE)
-        for done, window in enumerate(
-                _windows(src.width, src.height, DEFAULT_BLOCK_SIZE), 1):
-            labels = _map_roots(src.read(1, window=window), roots)
-            values, value_counts = np.unique(labels[labels > 0], return_counts=True)
-            for value, count in zip(values, value_counts):
-                value = int(value)
-                counts[value] = counts.get(value, 0) + int(count)
-            if window.row_off == 0:
-                border.update(int(value) for value in labels[0] if value)
-            if window.col_off == 0:
-                border.update(int(value) for value in labels[:, 0] if value)
-            if window.row_off + window.height == src.height:
-                border.update(int(value) for value in labels[-1] if value)
-            if window.col_off + window.width == src.width:
-                border.update(int(value) for value in labels[:, -1] if value)
-            if progress_callback is not None:
-                progress_callback(done, total_windows)
-    return counts, border
+    for label, count in enumerate(local_counts, 1):
+        root = roots[label]
+        counts[root] = counts.get(root, 0) + count
+    return counts
 
 
 def _fill_small_holes(mask_path, output_path, max_pixels, temp_dir,
-                      valid_data_path=None, progress_callback=None):
+                      valid_data_path=None, progress_callback=None, bounds=None):
+    import numpy as np
     import rasterio
+    from contextlib import ExitStack
 
     labels_path = os.path.join(temp_dir, "hole_labels.tif")
+    local_counts, border_labels = [], set()
     roots = _label_components_stream(
         mask_path, labels_path, foreground=False, connectivity=4,
+        local_counts=local_counts, border_labels=border_labels, bounds=bounds,
         progress_callback=(
-            (lambda done, total: progress_callback(done, total, 0, 4))
+            (lambda done, total: progress_callback(done, total, 0, 2))
             if progress_callback is not None else None))
-    counts, border = _component_counts(
-        labels_path, roots,
-        progress_callback=(
-            (lambda done, total: progress_callback(done, total, 1, 4))
-            if progress_callback is not None else None))
-    fill_roots = {root for root, count in counts.items() if root not in border and count <= max_pixels}
-    valid_src = rasterio.open(valid_data_path) if valid_data_path else None
-    with rasterio.open(mask_path) as src, rasterio.open(labels_path) as labels_src:
-        total_windows = _window_count(src.width, src.height, DEFAULT_BLOCK_SIZE)
-        profile = _output_profile(src.profile, "uint8", nodata=0)
+    counts = _sum_components(local_counts, roots)
+    border = {roots[label] for label in border_labels if label}
+    lookup = _root_lookup(roots, {
+        root: root not in border and count <= max_pixels for root, count in counts.items()})
+    has_holes = lookup.any()
+    current_count = 0
+    with rasterio.open(mask_path) as src, ExitStack() as stack:
+        valid_src = stack.enter_context(rasterio.open(valid_data_path)) if valid_data_path else None
+        labels_src = stack.enter_context(rasterio.open(labels_path)) if has_holes else None
+        total_windows, windows = _postprocess_blocks(src, bounds)
+        profile = _scratch_profile(src.profile, "uint8", nodata=0, sparse=bounds is not None)
         with rasterio.open(output_path, "w", **profile) as dst:
-            for done, window in enumerate(
-                    _windows(src.width, src.height, DEFAULT_BLOCK_SIZE), 1):
-                mask = src.read(1, window=window).astype(bool)
-                labels = _map_roots(labels_src.read(1, window=window), roots)
-                if fill_roots:
-                    import numpy as np
-                    mask |= np.isin(labels, list(fill_roots))
+            for done, window in enumerate(windows, 1):
+                mask = src.read(1, window=window)
+                if has_holes:
+                    mask |= lookup[labels_src.read(1, window=window)]
                 if valid_src is not None:
-                    mask &= valid_src.read(1, window=window).astype(bool)
-                dst.write(mask.astype("uint8"), 1, window=window)
+                    mask &= valid_src.read(1, window=window) != 0
+                current_count += int(np.count_nonzero(mask))
+                dst.write(mask, 1, window=window)
                 if progress_callback is not None:
-                    progress_callback(done, total_windows, 2, 4)
-    if valid_src is not None:
-        valid_src.close()
-    filled_count = sum(counts[root] for root in fill_roots)
+                    progress_callback(done, total_windows, 1, 2)
     try:
         os.remove(labels_path)
     except OSError:
         pass
-    return filled_count
-
-
-def _count_mask(path, progress_callback=None):
-    import rasterio
-    total = 0
-    with rasterio.open(path) as src:
-        total_windows = _window_count(src.width, src.height, DEFAULT_BLOCK_SIZE)
-        for done, window in enumerate(
-                _windows(src.width, src.height, DEFAULT_BLOCK_SIZE), 1):
-            total += int(src.read(1, window=window).astype(bool).sum())
-            if progress_callback is not None:
-                progress_callback(done, total_windows)
-    return total
+    return current_count
 
 
 def _morphology_pipeline(probability_path, config, temp_dir,
-                         valid_data_path=None, progress=None):
-    from scipy import ndimage
-
+                         valid_data_path=None, progress=None, bounds=None):
     current = os.path.join(temp_dir, "threshold.tif")
     if progress is not None:
         progress.update("threshold", 0, 1)
-    threshold_count, prob_stats = _threshold_probability(
-        probability_path, current, float(config.get("threshold", 0.5)),
+    current_count, prob_stats = _threshold_probability(
+        probability_path, current, float(config.get("threshold", 0.5)), bounds=bounds,
         progress_callback=(
             (lambda done, total: progress.update("threshold", done, total))
             if progress is not None else None))
-    counts = {"threshold_pixel_count": threshold_count}
-    current_count = threshold_count
+    counts = {"threshold_pixel_count": current_count}
+
     def advance(output):
         nonlocal current
         previous = current
@@ -879,89 +1094,53 @@ def _morphology_pipeline(probability_path, config, temp_dir,
             except OSError:
                 pass
 
-    if config.get("morph_closing", False):
-        size = max(1, int(config.get("morph_close_size", 5)))
-        structure = __import__("numpy").ones((size, size), dtype=bool)
-        output = os.path.join(temp_dir, "closing.tif")
-        progress_callback = None
+    def morph(phase, size, operations):
+        nonlocal current_count
+        # 空掩膜经闭运算、开运算或填洞后仍为空，保留所有阶段的审计计数。
+        if not current_count:
+            if progress is not None:
+                progress.update(phase, 1, 1)
+            return
+        size = max(1, int(size))
+        output = os.path.join(temp_dir, phase + ".tif")
         if progress is not None:
-            progress.update("closing", 0, 1, 0, 2)
-            progress_callback = lambda done, total: progress.update(
-                "closing", done, total, 0, 2)
-        _stream_binary_operation(
-            current, output,
-            lambda mask: ndimage.binary_closing(mask, structure=structure),
-            2 * (size // 2), valid_data_path, progress_callback)
-        advance(output)
-        current_count = _count_mask(
-            current,
+            progress.update(phase, 0, 1)
+        current_count = _stream_binary_operation(
+            current, output, _square_morphology(size, operations),
+            len(operations) * (size // 2), valid_data_path, bounds=bounds,
             progress_callback=(
-                (lambda done, total: progress.update("closing", done, total, 1, 2))
+                (lambda done, total: progress.update(phase, done, total))
                 if progress is not None else None))
+        advance(output)
+
+    closing = ("dilate", "erode")
+    opening = ("erode", "dilate")
+    if config.get("morph_closing", False):
+        morph("closing", config.get("morph_close_size", 5), closing)
     counts["post_closing_pixel_count"] = current_count
-    if config.get("fill_holes", False):
+    if config.get("fill_holes", False) and current_count:
         import rasterio
         with rasterio.open(current) as src:
             pixel_area = abs(float(src.transform.a * src.transform.e))
         max_pixels = max(1, int(float(config.get("max_hole_area_m2", 0) or 0) / pixel_area))
         output = os.path.join(temp_dir, "filled.tif")
         if progress is not None:
-            progress.update("fill_holes", 0, 1, 0, 4)
-        _fill_small_holes(
-            current, output, max_pixels, temp_dir, valid_data_path,
+            progress.update("fill_holes", 0, 1)
+        current_count = _fill_small_holes(
+            current, output, max_pixels, temp_dir, valid_data_path, bounds=bounds,
             progress_callback=(
                 (lambda done, total, pass_index, pass_count: progress.update(
                     "fill_holes", done, total, pass_index, pass_count))
                 if progress is not None else None))
         advance(output)
-        current_count = _count_mask(
-            current,
-            progress_callback=(
-                (lambda done, total: progress.update("fill_holes", done, total, 3, 4))
-                if progress is not None else None))
+    elif progress is not None:
+        progress.update("fill_holes", 1, 1)
     counts["post_fill_holes_pixel_count"] = current_count
     if config.get("smooth_boundary", False):
-        size = max(1, int(config.get("smooth_size", 3)))
-        structure = __import__("numpy").ones((size, size), dtype=bool)
-        output = os.path.join(temp_dir, "smooth.tif")
-        def smooth(mask):
-            return ndimage.binary_opening(
-                ndimage.binary_closing(mask, structure=structure), structure=structure)
-        progress_callback = None
-        if progress is not None:
-            progress.update("smooth_boundary", 0, 1, 0, 2)
-            progress_callback = lambda done, total: progress.update(
-                "smooth_boundary", done, total, 0, 2)
-        _stream_binary_operation(
-            current, output, smooth, 4 * (size // 2), valid_data_path,
-            progress_callback)
-        advance(output)
-        current_count = _count_mask(
-            current,
-            progress_callback=(
-                (lambda done, total: progress.update(
-                    "smooth_boundary", done, total, 1, 2))
-                if progress is not None else None))
+        morph("smooth_boundary", config.get("smooth_size", 3), closing + opening)
     counts["post_smooth_pixel_count"] = current_count
     if config.get("morph_opening", True):
-        size = max(1, int(config.get("morph_open_size", 3)))
-        structure = __import__("numpy").ones((size, size), dtype=bool)
-        output = os.path.join(temp_dir, "opening.tif")
-        progress_callback = None
-        if progress is not None:
-            progress.update("opening", 0, 1, 0, 2)
-            progress_callback = lambda done, total: progress.update(
-                "opening", done, total, 0, 2)
-        _stream_binary_operation(
-            current, output,
-            lambda mask: ndimage.binary_opening(mask, structure=structure),
-            2 * (size // 2), valid_data_path, progress_callback)
-        advance(output)
-        current_count = _count_mask(
-            current,
-            progress_callback=(
-                (lambda done, total: progress.update("opening", done, total, 1, 2))
-                if progress is not None else None))
+        morph("opening", config.get("morph_open_size", 3), opening)
     counts["post_opening_pixel_count"] = current_count
     return current, counts, prob_stats
 
@@ -990,8 +1169,69 @@ def _write_audit_json(path, summary, components_path, component_count=0,
         progress_callback(max(1, component_count), max(1, component_count))
 
 
+def _chunk_median(database, key, count):
+    """每次只读一个块。跨大斑块按浮点有序位分段选秩，保持精确中位数。"""
+    import numpy as np
+
+    def chunks():
+        for (data,) in database.execute(
+                "SELECT data FROM samples WHERE root=? AND rule=?", key):
+            yield np.frombuffer(data, dtype="float64")
+
+    lower, upper = (count - 1) // 2, count // 2
+    if count <= DEFAULT_BLOCK_SIZE ** 2:
+        values = np.concatenate(list(chunks()))
+        values.partition((lower, upper))
+        return (float(values[lower]) + float(values[upper])) / 2
+
+    # 正数翻转符号位，负数取反，得到按数值递增的无符号整数键。
+    sign = np.uint64(1 << 63)
+    ones = np.uint64((1 << 64) - 1)
+    ranks = [(0, lower), (0, upper)]
+    for shift in (48, 32, 16, 0):
+        histograms = {prefix: np.zeros(65536, dtype="int64") for prefix, _ in ranks}
+        for values in chunks():
+            bits = values.view("uint64")
+            ordered = bits ^ np.where(bits & sign, ones, sign)
+            digits = ordered >> shift
+            for prefix, histogram in histograms.items():
+                matched = digits if shift == 48 else digits[(digits >> 16) == prefix]
+                histogram += np.bincount((matched & 65535).astype("int32"), minlength=65536)
+        next_ranks = []
+        for prefix, index in ranks:
+            cumulative = np.cumsum(histograms[prefix])
+            digit = int(cumulative.searchsorted(index, side="right"))
+            skipped = int(cumulative[digit - 1]) if digit else 0
+            next_ranks.append(((prefix << 16) | digit, index - skipped))
+        ranks = next_ranks
+    keys = np.array([prefix for prefix, _ in ranks], dtype="uint64")
+    pair = (keys ^ np.where(keys & sign, sign, ones)).view("float64")
+    return (float(pair[0]) + float(pair[1])) / 2
+
+
+def _group_pixels(labels, valid):
+    """仅对有效前景稳定分组，保留每个组件原有的行优先求和顺序。"""
+    import numpy as np
+
+    indices = np.flatnonzero(valid & (labels != 0))
+    if not indices.size:
+        return
+    ids = labels.ravel()[indices]
+    if ids.min() == ids.max():
+        yield int(ids[0]), indices
+        return
+    order = np.argsort(ids, kind="stable")
+    ids, indices = ids[order], indices[order]
+    starts = np.flatnonzero(ids[1:] != ids[:-1]) + 1
+    start = 0
+    for end in (*starts, len(ids)):
+        yield int(ids[start]), indices[start:end]
+        start = end
+
+
 def _component_rule_statistics(labels_path, roots, dem_filled_path, params, bundle, config,
-                               temp_dir, progress_callback=None):
+                               temp_dir, counts, dem_usage, progress_callback=None, bounds=None):
+    from contextlib import ExitStack, closing
     import numpy as np
     import rasterio
     from rasterio.windows import transform as window_transform
@@ -1003,141 +1243,98 @@ def _component_rule_statistics(labels_path, roots, dem_filled_path, params, bund
         compute_dem_factors,
     )
 
-    ordered_rules = _ordered_rule_items(config)
-    enabled_rules = [(name, rule) for name, rule in ordered_rules if rule["enabled"]]
+    enabled_rules = [(name, rule) for name, rule in _ordered_rule_items(config) if rule["enabled"]]
+    mode = (dem_usage or {}).get("mode")
+    dem_path = params.get("dem_path") if enabled_rules else None
+    if not counts or mode in ("not_provided", "no_coverage"):
+        return dict.fromkeys(counts, 1.0), dict.fromkeys(counts, 0.0), {}
+    if not dem_path and mode == "full_coverage":
+        return dict.fromkeys(counts, 0.0), dict.fromkeys(counts, 1.0), {}
+
     fill_counts = {}
-    valid_counts = {}
-    pixel_counts = {}
     aggregates = {}
-    median_rules = [(name, rule) for name, rule in enabled_rules if rule["stat"] == "median"]
-    database = None
-    if median_rules:
-        database = sqlite3.connect(os.path.join(temp_dir, "component_values.sqlite"))
-        database.execute("PRAGMA journal_mode=OFF")
-        database.execute("PRAGMA synchronous=OFF")
-        database.execute("CREATE TABLE values_table (root INTEGER, rule TEXT, value REAL)")
-    dem_path = params.get("dem_path") or None
-    with rasterio.open(labels_path) as labels_src,             rasterio.open(dem_filled_path) as filled_src,             rasterio.open(params["input_path"]) as image_src:
-        dem_src = rasterio.open(dem_path) if dem_path and enabled_rules else None
-        try:
-            factor_radius = (
-                _factor_radius(config, image_src.transform, _crs_unit(image_src.crs))
-                if dem_src else 0)
-            total_windows = _window_count(
-                labels_src.width, labels_src.height, DEFAULT_BLOCK_SIZE)
-            stats_pass_count = 2 if median_rules else 1
-            for done, core in enumerate(
-                    _windows(labels_src.width, labels_src.height, DEFAULT_BLOCK_SIZE), 1):
-                labels = _map_roots(labels_src.read(1, window=core), roots)
-                component_roots = np.unique(labels[labels > 0])
-                if not component_roots.size:
-                    if progress_callback is not None:
-                        progress_callback(done, total_windows, 0, stats_pass_count)
-                    continue
-                filled = filled_src.read(1, window=core).astype(bool)
-                dem_valid = ~filled
-                for root in component_roots:
-                    component_mask = labels == root
-                    root = int(root)
-                    count = int(component_mask.sum())
-                    pixel_counts[root] = pixel_counts.get(root, 0) + count
-                    fill_counts[root] = fill_counts.get(root, 0) + int(
-                        filled[component_mask].sum())
-                    valid_counts[root] = valid_counts.get(root, 0) + int(
-                        dem_valid[component_mask].sum())
-                if not enabled_rules or dem_src is None:
-                    if progress_callback is not None:
-                        progress_callback(done, total_windows, 0, stats_pass_count)
-                    continue
-                expanded = _expand_window(core, factor_radius,
-                                          image_src.width, image_src.height)
-                transform = window_transform(expanded, image_src.transform)
-                dem, aligned_filled = _align_dem_window(
-                    dem_src, image_src.crs, transform,
-                    int(expanded.height), int(expanded.width))
-                aligned_valid = ~aligned_filled
-                if not aligned_valid.any():
-                    if progress_callback is not None:
-                        progress_callback(done, total_windows, 0, stats_pass_count)
-                    continue
-                raw_factors = compute_dem_factors(
-                    bundle, dem, transform, config, _crs_unit(image_src.crs))
-                factors = _factors_to_dict(raw_factors, _factor_config(bundle, config))
-                core_factors = {
-                    name: _crop_to_core(array, expanded, core)
-                    for name, array in factors.items()
-                }
-                core_dem_valid = _crop_to_core(aligned_valid, expanded, core)
-                for root_value in component_roots:
-                    root = int(root_value)
-                    component_mask = labels == root
-                    for rule_name, rule in enabled_rules:
-                        values = np.asarray(
-                            core_factors[str(rule["factor"])][
-                                component_mask & core_dem_valid])
-                        values = values[np.isfinite(values)]
-                        if not values.size:
-                            continue
-                        stat = str(rule["stat"])
-                        key = (root, rule_name)
-                        if stat == "mean":
-                            item = aggregates.setdefault(key, {"sum": 0.0, "count": 0})
-                            item["sum"] += float(values.sum(dtype="float64"))
-                            item["count"] += int(values.size)
-                        elif stat == "min":
-                            value = float(values.min())
-                            aggregates[key] = value if key not in aggregates else min(aggregates[key], value)
-                        elif stat == "max":
-                            value = float(values.max())
-                            aggregates[key] = value if key not in aggregates else max(aggregates[key], value)
-                        elif stat == "median":
-                            database.executemany(
-                                "INSERT INTO values_table(root, rule, value) VALUES (?, ?, ?)",
-                                ((root, rule_name, float(value)) for value in values),
-                            )
+    median_counts = {}
+    lookup = _root_lookup(roots)
+    with ExitStack() as stack:
+        labels_src = stack.enter_context(rasterio.open(labels_path))
+        filled_src = (stack.enter_context(rasterio.open(dem_filled_path))
+                      if mode != "full_coverage" else None)
+        dem_src = stack.enter_context(rasterio.open(dem_path)) if dem_path else None
+        if dem_src:
+            unit = _crs_unit(labels_src.crs)
+            factor_radius = _factor_radius(config, labels_src.transform, unit)
+        database = None
+        if dem_src and any(rule["stat"] == "median" for _, rule in enabled_rules):
+            database = stack.enter_context(closing(sqlite3.connect(
+                os.path.join(temp_dir, "component_values.sqlite"))))
+            database.execute("PRAGMA journal_mode=OFF")
+            database.execute("PRAGMA synchronous=OFF")
+            database.execute("CREATE TABLE samples(root INTEGER, rule TEXT, data BLOB)")
+        total_windows, windows = _postprocess_blocks(labels_src, bounds)
+        stats_pass_count = 2 if database is not None else 1
+        for done, core in enumerate(windows, 1):
+            raw = labels_src.read(1, window=core)
+            if raw.any():
+                labels = lookup[raw]
+                if filled_src is not None:
+                    filled = filled_src.read(1, window=core) != 0
+                    ids, sizes = np.unique(labels[filled & (labels != 0)], return_counts=True)
+                    for root, size in zip(ids.tolist(), sizes.tolist()):
+                        fill_counts[root] = fill_counts.get(root, 0) + size
+                if dem_src:
+                    expanded = _expand_window(core, factor_radius, labels_src.width, labels_src.height)
+                    transform = window_transform(expanded, labels_src.transform)
+                    dem, aligned_filled = _align_dem_window(
+                        dem_src, labels_src.crs, transform, int(expanded.height), int(expanded.width))
+                    valid = ~_crop_to_core(aligned_filled, expanded, core)
+                    if np.any(valid & (labels != 0)):
+                        raw_factors = compute_dem_factors(bundle, dem, transform, config, unit)
+                        factors = _factors_to_dict(raw_factors, _factor_config(bundle, config))
+                        arrays = [(name, rule["stat"], _crop_to_core(
+                            factors[rule["factor"]], expanded, core).ravel())
+                            for name, rule in enabled_rules]
+                        for root, indices in _group_pixels(labels, valid):
+                            for name, stat, array in arrays:
+                                values = array[indices]
+                                values = values[np.isfinite(values)]
+                                if values.size:
+                                    _aggregate_values(
+                                        (root, name), stat, values, aggregates, median_counts, database)
+            if progress_callback is not None:
+                progress_callback(done, total_windows, 0, stats_pass_count)
+        observed = {key: value[0] / value[1] if isinstance(value, tuple) else value
+                    for key, value in aggregates.items()}
+        if database is not None:
+            database.execute("CREATE INDEX samples_lookup ON samples(root, rule)")
+            for done, (key, count) in enumerate(median_counts.items(), 1):
+                observed[key] = _chunk_median(database, key, count)
                 if progress_callback is not None:
-                    progress_callback(done, total_windows, 0, stats_pass_count)
-            observed = {}
-            for key, aggregate in aggregates.items():
-                if isinstance(aggregate, dict):
-                    observed[key] = aggregate["sum"] / aggregate["count"] if aggregate["count"] else None
-                else:
-                    observed[key] = aggregate
-            if database is not None:
-                database.execute("CREATE INDEX values_lookup ON values_table(root, rule, value)")
-                total_roots = max(1, len(pixel_counts))
-                for done, root in enumerate(pixel_counts, 1):
-                    for rule_name, _rule in median_rules:
-                        count = database.execute(
-                            "SELECT COUNT(*) FROM values_table WHERE root=? AND rule=?",
-                            (root, rule_name)).fetchone()[0]
-                        if not count:
-                            observed[(root, rule_name)] = None
-                            continue
-                        offset = (count - 1) // 2
-                        limit = 2 if count % 2 == 0 else 1
-                        rows = database.execute(
-                            "SELECT value FROM values_table WHERE root=? AND rule=? "
-                            "ORDER BY value LIMIT ? OFFSET ?",
-                            (root, rule_name, limit, offset)).fetchall()
-                        observed[(root, rule_name)] = sum(row[0] for row in rows) / len(rows)
-                    if progress_callback is not None:
-                        progress_callback(done, total_roots, 1, 2)
-                if progress_callback is not None and not pixel_counts:
-                    progress_callback(1, 1, 1, 2)
-                database.close()
-        finally:
-            if dem_src is not None:
-                dem_src.close()
-    fill_fraction = {
-        root: float(fill_counts.get(root, 0)) / max(1, count)
-        for root, count in pixel_counts.items()
-    }
-    valid_fraction = {
-        root: float(valid_counts.get(root, 0)) / max(1, count)
-        for root, count in pixel_counts.items()
-    }
+                    progress_callback(done, len(median_counts), 1, 2)
+            if progress_callback is not None and not median_counts:
+                progress_callback(1, 1, 1, 2)
+
+    fill_fraction = {root: fill_counts.get(root, 0) / count for root, count in counts.items()}
+    valid_fraction = {root: (count - fill_counts.get(root, 0)) / count for root, count in counts.items()}
     return fill_fraction, valid_fraction, observed
+
+
+def _aggregate_values(key, stat, values, aggregates, median_counts, database):
+    import numpy as np
+
+    if stat == "mean":
+        total, size = aggregates.get(key, (0.0, 0))
+        aggregates[key] = total + float(values.sum(dtype="float64")), size + int(values.size)
+    elif stat == "min":
+        value = float(values.min())
+        aggregates[key] = min(aggregates.get(key, value), value)
+    elif stat == "max":
+        value = float(values.max())
+        aggregates[key] = max(aggregates.get(key, value), value)
+    elif stat == "median":
+        # 每个组件和规则在一个窗口内只写一行，避免逐像元 SQL 插入和排序。
+        data = np.ascontiguousarray(values, dtype="float64")
+        database.execute("INSERT INTO samples VALUES (?,?,?)", (*key, memoryview(data)))
+        median_counts[key] = median_counts.get(key, 0) + int(values.size)
 
 
 def _component_decisions(counts, pixel_area, config, fill_fraction,
@@ -1212,25 +1409,23 @@ def _component_decisions(counts, pixel_area, config, fill_fraction,
 def _finalize_components(mask_path, output_path, dem_filled_path, params, bundle, config,
                          temp_dir, probability_stats,
                          stage_counts, runtime_metadata, inference_audit,
-                         dem_usage, progress=None):
+                         dem_usage, progress=None, bounds=None):
     import numpy as np
     import rasterio
 
     labels_path = os.path.join(temp_dir, "foreground_labels.tif")
     if progress is not None:
-        progress.update("connected_components", 0, 1, 0, 2)
-    roots = _label_components_stream(
-        mask_path, labels_path, foreground=True, connectivity=8,
-        progress_callback=(
-            (lambda done, total: progress.update(
-                "connected_components", done, total, 0, 2))
-            if progress is not None else None))
-    counts, _border = _component_counts(
-        labels_path, roots,
-        progress_callback=(
-            (lambda done, total: progress.update(
-                "connected_components", done, total, 1, 2))
-            if progress is not None else None))
+        progress.update("connected_components", 0, 1)
+    local_counts = []
+    roots = {}
+    if stage_counts.get("post_opening_pixel_count") != 0:
+        roots = _label_components_stream(
+            mask_path, labels_path, foreground=True, connectivity=8, local_counts=local_counts,
+            bounds=bounds,
+            progress_callback=(
+                (lambda done, total: progress.update("connected_components", done, total))
+                if progress is not None else None))
+    counts = _sum_components(local_counts, roots)
     with rasterio.open(mask_path) as src:
         pixel_area = abs(float(src.transform.a * src.transform.e))
         profile = _output_profile(src.profile, "uint8", nodata=0)
@@ -1238,6 +1433,7 @@ def _finalize_components(mask_path, output_path, dem_filled_path, params, bundle
         progress.update("dem_rules", 0, 1)
     fill_fraction, valid_fraction, observed = _component_rule_statistics(
         labels_path, roots, dem_filled_path, params, bundle, config, temp_dir,
+        counts, dem_usage, bounds=bounds,
         progress_callback=(
             (lambda done, total, pass_index, pass_count: progress.update(
                 "dem_rules", done, total, pass_index, pass_count))
@@ -1284,18 +1480,18 @@ def _finalize_components(mask_path, output_path, dem_filled_path, params, bundle
         progress.update("component_decisions", 1, 1, 1, 2)
     if progress is not None:
         progress.update("write_result", 0, 1)
-    with rasterio.open(labels_path) as labels_src, rasterio.open(output_path, "w", **profile) as dst:
-        total_windows = _window_count(
-            labels_src.width, labels_src.height, DEFAULT_BLOCK_SIZE)
-        for done, window in enumerate(
-                _windows(labels_src.width, labels_src.height, DEFAULT_BLOCK_SIZE), 1):
-            labels = _map_roots(labels_src.read(1, window=window), roots)
-            unique, inverse = np.unique(labels, return_inverse=True)
-            values = np.asarray(
-                [1 if root and decisions[int(root)] else 0 for root in unique],
-                dtype="uint8",
-            )
-            output = values[inverse].reshape(labels.shape)
+    # 全部保留或全部丢弃时可跳过标签读取，零标签仍按窗口显式写出。
+    lookup = _root_lookup(roots, decisions) if kept and dropped else None
+    source_path = labels_path if lookup is not None else mask_path
+    with rasterio.open(source_path) as src, rasterio.open(output_path, "w", **profile) as dst:
+        total_windows, windows = _postprocess_blocks(src, bounds)
+        for done, window in enumerate(windows, 1):
+            if not kept:
+                output = np.zeros((int(window.height), int(window.width)), dtype="uint8")
+            else:
+                output = src.read(1, window=window)
+                if lookup is not None:
+                    output = lookup[output]
             dst.write(output, 1, window=window)
             if progress is not None:
                 progress.update("write_result", done, total_windows)
@@ -1333,7 +1529,7 @@ def _finalize_components(mask_path, output_path, dem_filled_path, params, bundle
     return summary
 
 
-def run_streaming_inference(params, progress_callback=None):
+def run_streaming_inference(params, progress_callback=None, *, model_loader=None):
     """执行不持有整图数组的推理、后处理与 GeoTIFF 写出。"""
     from land_cover_classification.pytorch_inference_core import (
         _crs_unit,
@@ -1348,7 +1544,7 @@ def run_streaming_inference(params, progress_callback=None):
     device_cfg = select_device()
     if progress_callback is not None:
         progress_callback("load", 1, 1, device=device_cfg["name"])
-    model = build_model(bundle, device_cfg)
+    model = (model_loader or build_model)(bundle, device_cfg)
     output_path = os.path.abspath(params["output_path"])
     output_dir = os.path.dirname(output_path)
     os.makedirs(output_dir, exist_ok=True)
@@ -1359,20 +1555,25 @@ def run_streaming_inference(params, progress_callback=None):
         image_profile, config, dem_info, plan, inference_audit, dem_usage = _write_probability_raster(
             params, bundle, model, device_cfg, probability_path, dem_filled_path,
             valid_data_path,
-            progress_callback)
+            progress_callback, graph_cache=getattr(model_loader, "graph_cache", None))
         with rasterio.open(params["input_path"]) as image_src:
             runtime_metadata = _runtime_metadata(
                 config, image_src.transform, _crs_unit(image_src.crs), dem_info)
             runtime_metadata["dem_usage"] = dem_usage
         postprocess_progress = _PostprocessProgress(progress_callback, config)
+        bounds = None
+        if inference_audit["pixel_window"] is not None:
+            from rasterio.windows import Window
+            bounds = _postprocess_window(
+                image_profile["width"], image_profile["height"], Window(**inference_audit["pixel_window"]))
         mask_path, stage_counts, probability_stats = _morphology_pipeline(
             probability_path, config, temp_dir, valid_data_path,
-            postprocess_progress)
+            postprocess_progress, bounds=bounds)
         summary = _finalize_components(
             mask_path, output_path, dem_filled_path, params, bundle, config,
             temp_dir, probability_stats,
             stage_counts, runtime_metadata, inference_audit, dem_usage,
-            postprocess_progress)
+            postprocess_progress, bounds=bounds)
     if progress_callback is not None:
         progress_callback("write", 1, 1)
     return {

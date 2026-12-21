@@ -1,5 +1,6 @@
 """本地项目元数据和不可变草稿快照，仅使用标准库。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
@@ -77,6 +78,7 @@ class LocalProject:
         self.root = Path(directory).resolve()
         self.lock = lock
         self.db = None
+        self._writer = None
         try:
             path = self.root / 'project.sqlite'
             if not path.is_file() or path.is_symlink() or getattr(path, 'is_junction', lambda: False)():
@@ -91,6 +93,9 @@ class LocalProject:
             self.project = dict(self.db.execute('SELECT * FROM project').fetchone())
             uuid.UUID(self.project['id'])
             self.project['directory'] = str(self.root)
+            if lock is not None:
+                # 仅持有本地项目锁的主连接设置日志模式，后台提交期间仍可读取影像身份。
+                self.db.execute('PRAGMA journal_mode=WAL').fetchone()
         except Exception:
             self.close()
             raise
@@ -130,6 +135,9 @@ class LocalProject:
 
     def close(self):
         """只关闭数据库并释放锁，绝不删除项目文件。"""
+        if self._writer is not None:
+            self._writer.shutdown(wait=True)
+            self._writer = None
         if self.db is not None:
             self.db.close()
             self.db = None
@@ -153,7 +161,8 @@ class LocalProject:
         if not relative or Path(relative).is_absolute():
             raise ValueError('项目内部路径无效。')
         path = self.root / relative
-        if path.resolve() == self.root or self.root not in path.resolve().parents:
+        resolved = path.resolve()
+        if resolved == self.root or self.root not in resolved.parents:
             raise ValueError('项目内部路径超出项目目录。')
         for part in (path, *path.parents):
             if part == self.root:
@@ -262,6 +271,26 @@ class LocalProject:
             os.fsync(stream.fileno())
         os.replace(temporary, path)
         return (identifier, image_id, self.relative_path(path), digest, revision, kind, reason, now())
+
+    def copy_generation(self, image_id, source):
+        """将会话临时库连同 WAL 中已提交的数据保存为项目内独立工作文件。"""
+        destination = Path(self.working_directory(image_id)) / ('generation_' + uuid.uuid4().hex + '.gpkg')
+        snapshot_gpkg(source, destination)
+        return destination
+
+    def queue_recovery(self, image_id, source, reason):
+        """项目锁释放前按发布顺序完成快照。线程只接收路径和标识，使用自己的数据库连接。"""
+        if self._writer is None:
+            self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='lcc_recovery')
+        return self._writer.submit(self._write_recovery, self.root, self.project['id'], image_id, source, reason)
+
+    @staticmethod
+    def _write_recovery(root, project_id, image_id, source, reason):
+        with closing(LocalProject(root)) as store:
+            if store.project['id'] != project_id:
+                raise ValueError('自动恢复目标项目已变化。')
+            destination = store.copy_generation(image_id, source)
+            return store.register_generation(image_id, destination, reason)
 
     def register_generation(self, image_id, source, reason, revision=None):
         """文件完成后事务登记当前草稿及最新自动恢复；事务失败保留旧引用。"""

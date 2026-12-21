@@ -57,12 +57,10 @@ from .ai_edit_controller import AiEditController
 from .ai_segment_tool import AiSegmentMapTool
 from .inference_roi_tool import InferenceRoiMapTool
 from .draft_session import (
-    FIELD_FEATURE_UUID,
-    FIELD_ORIGIN,
-    FIELD_RUN_ID,
     DraftComposer,
     DraftSession,
     layer_uri,
+    validated_draft_layer,
 )
 from .export_service import ExportService
 from .project_panel import ProjectPanel
@@ -75,7 +73,6 @@ from .raster_input_adapter import (
     RasterInputSession,
     create_conversion_task,
     inspect_with_qgis_gdal,
-    probe_runtime,
     resolve_source_path,
     same_source_path,
 )
@@ -657,6 +654,12 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         self._fusion_undo_available = False
         self.iface = iface
         self._process = None
+        self._idle_inference = None
+        self._reuse_inference = False
+        self._inference_done = False
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.timeout.connect(self._release_idle_inference)
         self._active_inference_roi = None
         self._drawn_roi_geometry = None
         self._drawn_roi_input_path = None
@@ -672,6 +675,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         self._process_output_buffer = b""
         self._process_diagnostics = BoundedDiagnostics()
         self._label_path = None
+        self._label_pixel_window = None
         self._draft_session = DraftSession()
         self._draft_composer = DraftComposer()
         self._inference_controller = InferenceController()
@@ -1214,6 +1218,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
             self._class_labels = ["background", LANDSLIDE_CLASS_NAME]
             self._draft_path = None
             self._label_path = None
+            self._label_pixel_window = None
             self.exportRasterBtn.setEnabled(False)
             self.undoFusionBtn.setEnabled(False)
             self.statusLabel.setText(
@@ -1265,6 +1270,8 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
     @refresh_workflow
     def _discard_draft_session(self, preserve=False):
         """解除画布引用；退出保存失败时保留磁盘目录供人工恢复。"""
+        if getattr(self, "_project_panel", None):
+            self._project_panel.finish_recovery()
         if preserve and getattr(self, "_project_panel", None):
             self._project_panel.record_recovery('退出保存未完成')
         if preserve and self._layer_is_usable(self._draft_layer):
@@ -1285,7 +1292,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         except Exception:
             pass
         if preserve:
-            directory = self._draft_session.directory
+            directory = self._draft_session.active_directory
             self._draft_session = DraftSession()
             panel = getattr(self, "_project_panel", None)
             if panel and directory:
@@ -1298,30 +1305,13 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
 
     def _validate_draft_generation(self, generation):
         """校验 generation 文件、draft 子图层和固定字段契约。"""
-        if not generation:
-            raise IOError("草稿 generation 路径为空。")
-        generation = os.path.abspath(generation)
-        if not os.path.isfile(generation):
-            raise IOError("草稿 generation 不存在: {}".format(generation))
-        probe = QgsVectorLayer(layer_uri(generation), "draft_check", "ogr")
-        required_fields = {
-            FIELD_CLASS_ID,
-            FIELD_CLASS_NAME,
-            FIELD_SOURCE_ID,
-            FIELD_FEATURE_UUID,
-            FIELD_ORIGIN,
-            FIELD_RUN_ID,
-        }
-        if not probe.isValid() or not required_fields.issubset(
-                {field.name() for field in probe.fields()}):
-            raise IOError("草稿 generation 校验失败: {}".format(generation))
-        probe = None
-        return generation
+        validated_draft_layer(generation)
+        return os.path.abspath(generation)
 
     def _draft_layer_belongs_to_current_session(self, layer):
         """判断已加载草稿层是否来自当前 DraftSession 工作目录。"""
         source_path = self._draft_layer_source_path(layer)
-        directory = self._draft_session.directory
+        directory = self._draft_session.active_directory
         if not source_path or not directory:
             return False
         return (
@@ -1405,7 +1395,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         return layer
 
     @refresh_workflow
-    def _publish_draft_generation(self, generation):
+    def _publish_draft_generation(self, generation, background_recovery=False):
         """校验并发布 generation，始终复用同一个可见草稿层。"""
         generation = self._validate_draft_generation(generation)
         layer = self._find_reusable_session_draft_layer()
@@ -1437,7 +1427,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         self._draft_session.layer = layer
         panel = getattr(self, "_project_panel", None)
         if panel:
-            panel.record_recovery()
+            panel.record_recovery(background=background_recovery)
         self._mark_session_draft_layer(layer)
 
         try:
@@ -1481,6 +1471,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         if self._draft_session.is_replacing:
             return
         try:
+            self._project_panel.finish_recovery()
             self._draft_composer.mark_manual_changes(
                 self._draft_layer, self._draft_session.edit_snapshot_path)
         except Exception as exc:  # noqa: BLE001
@@ -1598,7 +1589,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         source_path = source_metadata["source_path"]
         python_executable = pytorch_deps_check.default_python_executable()
         environment = pytorch_deps_check.runtime_environment()
-        direct = probe_runtime(
+        direct = self._input_adapter.probe(
             python_executable, source_path, environment=environment)
         if direct.get("ok"):
             on_ready(
@@ -1609,7 +1600,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
 
         cached = self._input_adapter.cached_path(source_path)
         if cached:
-            cached_probe = probe_runtime(
+            cached_probe = self._input_adapter.probe(
                 python_executable, cached, environment=environment)
             if cached_probe.get("ok"):
                 on_ready(
@@ -1638,7 +1629,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
                         direct_error,
                         error or "未知错误"))
                 return
-            converted_probe = probe_runtime(
+            converted_probe = self._input_adapter.probe(
                 python_executable, converted_path, environment=environment)
             if not converted_probe.get("ok"):
                 self._set_adapter_busy(False)
@@ -1673,6 +1664,8 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         self._process_output_buffer = b""
         self._process_diagnostics = BoundedDiagnostics()
         self._dem_usage = None
+        self._inference_done = False
+        self._label_pixel_window = None
         if not self._draft_session.is_active:
             raise RuntimeError("推理会话尚未初始化。")
         self._label_path = os.path.join(
@@ -1695,15 +1688,6 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         with open(self._params_file, "w", encoding="utf-8") as handle:
             json.dump(params, handle, ensure_ascii=False)
 
-        self._process = QProcess(self)
-        self._process.setProcessChannelMode(QProcess.MergedChannels)
-        self._process.setProcessEnvironment(self._pytorch_process_environment())
-        self._process.setWorkingDirectory(tempfile.gettempdir())
-        self._process.readyReadStandardOutput.connect(
-            self._on_process_output)
-        self._process.finished.connect(self._on_process_finished)
-        self._process.errorOccurred.connect(self._on_process_error)
-
         self.runBtn.setEnabled(False)
         self.canvasInferenceBtn.setEnabled(False)
         self.drawRoiBtn.setEnabled(False)
@@ -1722,12 +1706,59 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         self.statusLabel.setText(
             "PyTorch 推理运行中({}模式)：{}...".format(mode_label, dem_status))
 
+        executable = pytorch_deps_check.default_python_executable()
+        self._reuse_inference = os.environ.get("LCC_KEEP_RUNNER", "1") != "0"
+        self._idle_timer.stop()
+        if (self._reuse_inference and self._idle_inference is not None
+                and self._idle_inference.state() == QProcess.Running
+                and self._idle_inference.program() == executable):
+            self._process, self._idle_inference = self._idle_inference, None
+            self._process.readAllStandardOutput()
+            request = (json.dumps({"params": self._params_file}, ensure_ascii=False) + "\n").encode("utf-8")
+            if self._process.write(request) == len(request):
+                return
+            self._idle_inference, self._process = self._process, None
+        self._release_idle_inference()
+        self._process = QProcess(self)
+        self._process.setProcessChannelMode(QProcess.MergedChannels)
+        self._process.setProcessEnvironment(self._pytorch_process_environment())
+        self._process.setWorkingDirectory(tempfile.gettempdir())
+        self._process.readyReadStandardOutput.connect(self._on_process_output)
+        self._process.finished.connect(self._on_process_finished)
+        self._process.errorOccurred.connect(self._on_process_error)
         runner = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "pytorch_inference_runner.py")
-        self._process.start(
-            pytorch_deps_check.default_python_executable(),
-            [runner, "--params", self._params_file],
-        )
+        arguments = [runner, "--params", self._params_file]
+        if self._reuse_inference:
+            arguments.append("--keep-alive")
+        self._process.start(executable, arguments)
+
+    def _release_idle_inference(self):
+        """释放空闲子进程，不干扰正在运行或正在取消的任务。"""
+        self._idle_timer.stop()
+        process, self._idle_inference = self._idle_inference, None
+        if process is not None:
+            if process.state() == QProcess.NotRunning:
+                process.deleteLater()
+            else:
+                process.finished.connect(process.deleteLater)
+                process.kill()
+
+    def _finish_reusable_inference(self, process):
+        """完成事件只属于当前任务，取消或退出信号仍走原有结束路径。"""
+        if (self._process is not process or self._cancel_requested or not self._inference_done
+                or process.state() != QProcess.Running):
+            return
+        if self._process_error_message:
+            process.kill()
+            return
+        try:
+            self._on_process_completed()
+        finally:
+            if self._process is process:
+                self._idle_inference, self._process = process, None
+                self._idle_timer.start(300000)
+                self._cleanup_process()
 
     def _clean_process_environment(self):
         env = QProcessEnvironment()
@@ -1831,7 +1862,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
             self.statusLabel.setText("正在取消...")
 
     def _on_process_output(self):
-        if self._process is None:
+        if self._process is None or (isinstance(self.sender(), QProcess) and self.sender() is not self._process):
             return
         data = bytes(self._process.readAllStandardOutput())
         self._consume_process_output(data)
@@ -1875,8 +1906,18 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
             self._process_error_details = payload.get("details") or []
             self._process_error_traceback = payload.get("traceback", "")
         elif event == "done":
+            if self._reuse_inference and self._process is not None:
+                if self._inference_done or payload.get("label_path") != os.path.abspath(self._label_path):
+                    self._process_error_message = "推理结果与当前任务不匹配。"
+                    self._process.kill()
+                    return
+                # 等待当前 stdout 缓冲整批解析完成后再开始融合。
+                process = self._process
+                QTimer.singleShot(0, lambda: self._finish_reusable_inference(process))
+            self._inference_done = True
             self._label_path = payload.get("label_path", self._label_path)
             self._dem_usage = payload.get("dem_usage") or None
+            self._label_pixel_window = (payload.get("roi") or {}).get("pixel_window")
 
     def _inference_error_text(self, exit_code):
         message = self._process_error_message
@@ -1890,6 +1931,8 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
 
     def _log_inference_error(self, message):
         sections = [message]
+        if self._process_error_details:
+            sections.append("异常链\n" + "\n".join(map(str, self._process_error_details)))
         if self._process_error_traceback:
             sections.append(self._process_error_traceback)
         if self._process_diagnostics:
@@ -1899,15 +1942,22 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
             "\n\n".join(sections), SETTINGS_GROUP, Qgis.Critical)
 
     def _on_process_finished(self, exit_code, exit_status):
+        if isinstance(self.sender(), QProcess) and self.sender() is not self._process:
+            if self.sender() is self._idle_inference:
+                self._release_idle_inference()
+            return
         if self._process is None:
             return
         self._on_process_output()
         self._consume_process_output(b"", final=True)
         if self._cancel_requested:
             self.statusLabel.setText("推理已取消，原草稿保持不变。")
-        elif exit_code == 0 and exit_status == QProcess.NormalExit:
+        elif (exit_code == 0 and exit_status == QProcess.NormalExit and not self._process_error_message
+              and (self._inference_done or not self._reuse_inference)):
             self._on_process_completed()
         else:
+            if self._reuse_inference and exit_code == 0 and not self._process_error_message:
+                self._process_error_message = "推理进程已退出，未收到本次任务的完成事件。"
             msg = self._inference_error_text(exit_code)
             self._log_inference_error(msg)
             self.statusLabel.setText(msg)
@@ -2017,6 +2067,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
                 self._label_path,
                 self._inference_controller.landslide_class_id,
                 self._inference_controller.run_id,
+                pixel_window=self._label_pixel_window,
             )
 
         except Exception as exc:  # noqa: BLE001
@@ -3100,6 +3151,8 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
             return default
 
     def _on_process_error(self, error):
+        if isinstance(self.sender(), QProcess) and self.sender() is not self._process:
+            return
         if error == QProcess.Crashed:
             return
         msg = "无法启动推理子进程:{}".format(error)
@@ -3186,6 +3239,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
 
         if self._process is not None:
             cleanup(self._process.kill)
+        cleanup(self._release_idle_inference)
         cleanup(lambda: self._stop_ai_editing(silent=True))
         cleanup(self._clear_drawn_roi)
         cleanup(lambda: self._discard_draft_session(preserve=preserve))
@@ -3206,6 +3260,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
 
     @refresh_workflow
     def _on_ai_start(self):
+        self._release_idle_inference()
         if getattr(self, "_workflow_ui", None):
             if self._workflow_ui.sam3.busy:
                 return
@@ -3469,7 +3524,7 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
         try:
             generation = self._draft_composer.append_user_geometry(
                 self._draft_session, geometry)
-            self._publish_draft_generation(generation)
+            self._publish_draft_generation(generation, background_recovery=True)
             self.exportRasterBtn.setEnabled(True)
             self._invalidate_fusion_undo()
         except Exception as exc:  # noqa: BLE001

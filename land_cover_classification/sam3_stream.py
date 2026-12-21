@@ -79,13 +79,23 @@ def read_rgb(ds, bands, bounds):
     return _ensure_uint8_image(rgb), valid
 
 
-def vectorize(mask, valid, bounds):
+def vectorize(mask, valid, bounds, core_slice=None):
+    import cv2
     from affine import Affine
     x, y, r, b = bounds
-    pixels = mask & valid
+    pixels = np.ascontiguousarray(mask & valid, dtype=bool)
+    if core_slice is not None and not pixels[core_slice].any():
+        return MultiPolygon()
     tr = Affine((r-x)/mask.shape[1], 0, x, 0, (b-y)/mask.shape[0], y)
-    return polygon(union_all([shape(g) for g, _ in shapes(pixels.astype('uint8'), mask=pixels,
-                                                          transform=tr)]))
+    # 仅在原像素网格上裁切，缩放过的交互精修窗口沿用原仿射运算顺序。
+    if tr.a == tr.e == 1:
+        left, top, width, height = cv2.boundingRect(pixels.view('uint8'))
+        if not width:
+            return MultiPolygon()
+        pixels = pixels[top:top+height, left:left+width]
+        tr = tr * Affine.translation(left, top)
+    parts = [shape(g) for g, _ in shapes(pixels.view('uint8'), mask=pixels, transform=tr)]
+    return polygon(parts[0] if len(parts) == 1 else union_all(parts))
 
 
 def crop_bounds(ds, points, rect, active=None):
@@ -305,11 +315,14 @@ class Candidates:
             overlap = geom.intersection(other).area
             if overlap <= 0:
                 continue
-            common = box(*previous).intersection(box(*window))
-            local_union = geom.intersection(common).area + other.intersection(common).area - overlap
+            merge = False
+            if previous != list(window):
+                common = box(*previous).intersection(box(*window))
+                local_union = geom.intersection(common).area + other.intersection(common).area - overlap
+                merge = (overlap >= 0.65*local_union
+                         and not common.covers(geom) and not common.covers(other))
             # 双方均延伸出公共条带，且在条带内形状一致，才拼接跨界片段。
-            if (previous != list(window) and overlap >= 0.65*local_union
-                    and not common.covers(geom) and not common.covers(other)):
+            if merge:
                 geom = polygon(geom.union(other))
                 score = max(score, old_score)
             elif overlap >= 0.5*(geom.area + other.area - overlap):
@@ -359,7 +372,11 @@ def segment(ds, bands, model, targets, roi, threshold, candidates, check, progre
         if not core.intersects(area):
             continue
         rgb, valid = read_rgb(ds, bands, bounds)
-        if not valid.any():
+        # 识别读窗不超过 SIZE，与影像逐像元对齐。只检查核心区是否命中，
+        # 构面仍包含 halo 中的完整轮廓，供相邻窗口拼接。
+        x, y, right, bottom = map(int, core.bounds)
+        core_slice = (slice(y-bounds[1], bottom-bounds[1]), slice(x-bounds[0], right-bounds[0]))
+        if not valid[core_slice].any():
             continue
         features = model.encode(rgb)
         for index, prompt in enumerate(prompts):
@@ -367,10 +384,10 @@ def segment(ds, bands, model, targets, roi, threshold, candidates, check, progre
             progress(stage='识别', window=n, total=total, category=targets[index]['name'], count=count)
             for mask, score in model.detect(features, prompt, valid.shape, threshold):
                 check()
-                geom = vectorize(mask, valid, bounds)
-                if geom.is_empty or geom.intersection(core).area <= 0:
+                geom = vectorize(mask, valid, bounds, core_slice)
+                if geom.is_empty:
                     continue
-                clipped = polygon(geom.intersection(area))
+                clipped = geom if roi['mode'] == 'full' else polygon(geom.intersection(area))
                 if not clipped.is_empty:
                     candidates.insert(index, score, clipped, bounds)
                     count += 1

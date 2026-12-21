@@ -55,11 +55,13 @@ class Sam3Panel(W.QWidget):
         outer = W.QVBoxLayout(self.body)
         outer.setContentsMargins(0, 0, 0, 0)
         self.tabs = W.QTabWidget()
+        self.tabs.setSizePolicy(W.QSizePolicy.Preferred, W.QSizePolicy.Maximum)
         outer.addWidget(self.tabs)
         pcs, pvs = W.QWidget(), W.QWidget()
         self.tabs.addTab(pcs, '概念识别')
         self.tabs.addTab(pvs, '单对象精修')
         self.tabs.currentChanged.connect(self.tab_changed)
+        self.tabs.currentChanged.connect(self._adjust_tabs_height)
         grid = W.QGridLayout(pcs)
         self.input = W.QPlainTextEdit()
         self.input.setPlaceholderText('输入识别目标，如 滑坡、建筑、river')
@@ -139,6 +141,18 @@ class Sam3Panel(W.QWidget):
         self.status.setWordWrap(True)
         outer.addWidget(self.status)
         outer.addWidget(self.controls)
+        self._adjust_tabs_height()
+
+    def _adjust_tabs_height(self, index=None):
+        """按当前页内容收紧选项卡，避免单对象精修留下概念识别页的空白高度。"""
+        del index
+        page = self.tabs.currentWidget()
+        if page is None:
+            return
+        page_height = page.sizeHint().height()
+        tab_height = self.tabs.tabBar().sizeHint().height()
+        # QTabWidget 没有 QFrame 的 frameWidth，保留少量边框余量即可。
+        self.tabs.setMaximumHeight(max(0, page_height + tab_height + 4))
 
     def button(self, grid, row, title, action, other=None, second=None):
         for column, (text, callback) in enumerate(((title, action), (other, second))):
@@ -166,7 +180,11 @@ class Sam3Panel(W.QWidget):
     def sync(self, image, busy):
         key = (image['project_id'], image['id']) if image else None
         if key != self.key:
-            self.reset()
+            panel = self.d._project_panel
+            following = key[0] if key else None
+            if not key and panel.switching and panel.project:
+                following = panel.project['id']
+            self.reset(following=following)
             if image:
                 try:
                     self.results.bind(image)
@@ -176,16 +194,16 @@ class Sam3Panel(W.QWidget):
                     self.status.setText(str(exc))
         self.tabs.setEnabled(bool(self.key) and not busy)
         self.controls.setEnabled(bool(self.key) and not busy)
-        self.cancel.setEnabled(bool(self.worker.queue) or self.preparing)
+        self.cancel.setEnabled((bool(self.worker.queue) and not self.worker.idle_project) or self.preparing)
         if self.preparing and not self.d._adapter_busy:
             self.adapter_check.start(0)
         self.stop.setEnabled(not busy)
         self.toggle.setEnabled(not self.busy and not self.preparing)
 
-    def release(self):
+    def release(self, *, following=None):
         self.map.stop()
         self.map.clear()
-        self.worker.close()
+        self.worker.unbind(self.key[0] if self.key else None, following)
         if self.preview_dir:
             self.preview_dir.cleanup()
             self.preview_dir = None
@@ -194,9 +212,9 @@ class Sam3Panel(W.QWidget):
         self.preview = None
         self.status.setText('SAM3 已停止。')
 
-    def reset(self):
+    def reset(self, *, following=None):
         self.adapter_check.stop()
-        self.release()
+        self.release(following=following)
         self.cleanup()
         self.key = self.roi = self.replace = None
         self.history.clear()
@@ -406,13 +424,7 @@ class Sam3Panel(W.QWidget):
 
     def delete_selected(self):
         self.exclusive()
-        reference, label = self.results.deletion_target()
-        answer = W.QMessageBox.question(
-            self.d, '删除选中对象', f'确定从当前草稿删除选中的「{label}」对象？\n该对象的精修预览也会清除。',
-            W.QMessageBox.Yes | W.QMessageBox.Cancel, W.QMessageBox.Cancel)
-        if answer != W.QMessageBox.Yes:
-            return
-        self.exclusive()
+        reference, _ = self.results.deletion_target()
         self.busy = True
         try:
             self.d._workflow_ui.refresh()
@@ -457,18 +469,25 @@ class Sam3Panel(W.QWidget):
         name = self.name.text().strip()
         if not name or not self.preview:
             raise ValueError('请填写类别并先生成有效预览。')
-        self.exclusive()
+        # publish 会在写入前核验项目、影像指纹和空间参考。
+        self.exclusive(validate=False)
         if self.preview_binding != self.input_key():
             raise ValueError('输入影像或波段已变化，请重新预测。')
-        self.map.stop()
+        selecting = self.replace is not None
         self.busy = True
         try:
             self.d._workflow_ui.refresh()
             self.results.publish([(name, self.preview)], self.replace)
-            self.status.setText(f'已将「{name}」写入当前草稿。')
             self.reset_refine()
+            self.name.setText(name)
         finally:
             self.finish()
+        # 延续本次操作，精修后选下一个对象，新增后从空提示开始。
+        mode = 'pick' if selecting else 'point'
+        if self.map.canvas.mapTool() is not self.map.tool or getattr(self.map.tool, 'mode', None) != mode:
+            self.map.start(mode, self.on_capture)
+        hint = '请点选下一个草稿对象。' if selecting else '可继续点选新增对象。'
+        self.status.setText(f'已将「{name}」写入当前草稿。{hint}')
 
     def input_key(self):
         return (self.key, self.d._input_adapter_request_id, source_fingerprint(self.d._input_path),
@@ -526,6 +545,7 @@ class Sam3Panel(W.QWidget):
             self.bar.setValue(0)
             self.status.setText('正在预测…' if self.worker.process else '正在启动 SAM3…')
             self.d._workflow_ui.refresh()
+            self.d._release_idle_inference()
             self.worker.start(commands)
             self.cancel.setEnabled(True)
         except Exception as exc:

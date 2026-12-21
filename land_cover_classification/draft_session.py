@@ -9,8 +9,7 @@ import shutil
 import tempfile
 import uuid
 
-from qgis.PyQt.QtCore import QVariant
-from qgis.core import QgsFeature, QgsFeatureRequest, QgsField, QgsGeometry, QgsVectorLayer, QgsWkbTypes
+from qgis.core import QgsFeature, QgsFeatureRequest, QgsGeometry, QgsVectorLayer, QgsWkbTypes
 
 FIELD_CLASS_ID = "class_id"
 FIELD_CLASS_NAME = "class_name"
@@ -67,11 +66,28 @@ def layer_uri(path):
     """返回统一的 GeoPackage 图层 URI。"""
     return "{}|layername={}".format(path, LAYER_NAME)
 
+
+def validated_draft_layer(path, layer=None):
+    """校验草稿文件和固定字段，允许复用刚提交的副本或继续逐要素检查。"""
+    if not path:
+        raise IOError("草稿 generation 路径为空。")
+    if not os.path.isfile(path):
+        raise IOError("草稿 generation 不存在: {}".format(path))
+    if layer is None:
+        layer = QgsVectorLayer(layer_uri(os.path.abspath(path)), "draft_check", "ogr")
+    required = {FIELD_CLASS_ID, FIELD_CLASS_NAME, FIELD_SOURCE_ID,
+                FIELD_FEATURE_UUID, FIELD_ORIGIN, FIELD_RUN_ID}
+    if not layer.isValid() or not required.issubset({field.name() for field in layer.fields()}):
+        raise IOError("草稿 generation 校验失败: {}".format(path))
+    return layer
+
+
 class DraftSession:
     """管理工作 generation，明确区分项目持久目录与临时会话。"""
 
     def __init__(self):
         self.directory = None
+        self.edit_directory = None
         self.persistent = False
         self.revision = None
         self.input_path = None
@@ -112,6 +128,24 @@ class DraftSession:
         self.generation_index += 1
         return self._generation_path(self.generation_index, prefix)
 
+    def next_edit_path(self, prefix):
+        """交互编辑在会话专属临时目录中完成，项目盘的写入由恢复任务负责。"""
+        if not self.persistent:
+            return self.next_generation_path(prefix)
+        if self.edit_directory is None:
+            self.edit_directory = tempfile.mkdtemp(prefix="lcc_draft_session_")
+        return os.path.join(self.edit_directory, os.path.basename(self.next_generation_path(prefix)))
+
+    @property
+    def is_local_edit(self):
+        return bool(self.edit_directory and self.generation_path
+                    and os.path.dirname(self.generation_path) == self.edit_directory)
+
+    @property
+    def active_directory(self):
+        """当前可见草稿实际所在目录，保存失败时也用于定位工作文件。"""
+        return self.edit_directory if self.is_local_edit else self.directory
+
     def activate_generation(self, path, layer=None):
         """在校验完成后原子地把可见图层切换到新 generation。"""
         if not os.path.isfile(path):
@@ -122,6 +156,7 @@ class DraftSession:
         if target_layer is None:
             self.generation_path = path
             self.layer = layer
+            self.revision = None
             return
 
         previous_source = None
@@ -164,6 +199,7 @@ class DraftSession:
 
         self.generation_path = path
         self.layer = target_layer
+        self.revision = None
 
     def mark_exported(self):
         """记录成功导出的 generation。"""
@@ -199,13 +235,18 @@ class DraftSession:
         self.fusion_snapshot_path = None
         self.revision = None
 
+        edit_directory = self.edit_directory
+        self.edit_directory = None
+        if edit_directory:
+            shutil.rmtree(edit_directory, ignore_errors=True)
         directory = self.directory
         persistent = self.persistent
         self.persistent = False
         if not persistent and directory and os.path.isdir(directory):
             shutil.rmtree(directory, ignore_errors=True)
         self.directory = None
-        return directory if not persistent and directory and os.path.isdir(directory) else None
+        residue = edit_directory if persistent else directory
+        return residue if residue and os.path.isdir(residue) else None
 
     def _generation_path(self, index, prefix="generation"):
         return os.path.join(self.directory, "{}_{:04d}_{}.gpkg".format(prefix, index, uuid.uuid4().hex))
@@ -232,70 +273,75 @@ class DraftComposer:
         self._create_fields(layer, ogr)
         dataset = None
 
-    def create_inference_candidate(self, label_path, output_path,
-                                   label_class_id, run_id):
-        """使用 Processing 从类别 GeoTIFF 提取 landslide 候选。"""
-        import processing
+    @staticmethod
+    @contextmanager
+    def _write_transaction(layer):
+        """在新建的 GeoPackage 内批量写入，失败时不发布半成品。"""
+        if layer.StartTransaction() != 0:
+            raise IOError("无法启动草稿写入事务。")
+        try:
+            yield
+            if layer.CommitTransaction() != 0:
+                raise IOError("提交草稿写入事务失败。")
+        except BaseException:
+            layer.RollbackTransaction()
+            raise
 
-        result = processing.run("gdal:polygonize", {
-            "INPUT": label_path,
-            "BAND": 1,
-            "FIELD": "label_value",
-            "EIGHT_CONNECTEDNESS": False,
-            "EXTRA": "",
-            "OUTPUT": output_path,
-        })
-        candidate_path = result.get("OUTPUT")
-        if not candidate_path or not os.path.isfile(candidate_path):
-            raise IOError("推理候选矢量化失败。")
-        layer = QgsVectorLayer(candidate_path, "inference_candidate", "ogr")
-        if not layer.isValid():
-            raise IOError("无法加载推理候选矢量。")
-        required_fields = [
-            QgsField(FIELD_CLASS_ID, QVariant.Int),
-            QgsField(FIELD_CLASS_NAME, QVariant.String),
-            QgsField(FIELD_SOURCE_ID, QVariant.Int),
-            QgsField(FIELD_FEATURE_UUID, QVariant.String),
-            QgsField(FIELD_ORIGIN, QVariant.String),
-            QgsField(FIELD_RUN_ID, QVariant.String),
-        ]
-        provider = layer.dataProvider()
-        existing = {field.name() for field in layer.fields()}
-        missing = [field for field in required_fields
-                   if field.name() not in existing]
-        if missing and not provider.addAttributes(missing):
-            raise IOError("无法创建推理候选字段。")
-        layer.updateFields()
-        fields = {field.name(): index for index, field in
-                  enumerate(layer.fields())}
-        if "label_value" not in fields or not layer.startEditing():
-            raise IOError("无法编辑推理候选矢量。")
-        source_id = 1
-        for feature in layer.getFeatures():
-            if feature["label_value"] != int(label_class_id):
-                layer.deleteFeature(feature.id())
-                continue
-            layer.changeAttributeValue(feature.id(), fields[FIELD_CLASS_ID],
-                                       LANDSLIDE_CLASS_ID)
-            layer.changeAttributeValue(feature.id(), fields[FIELD_CLASS_NAME],
-                                       LANDSLIDE_CLASS_NAME)
-            layer.changeAttributeValue(feature.id(), fields[FIELD_SOURCE_ID],
-                                       source_id)
-            layer.changeAttributeValue(feature.id(), fields[FIELD_FEATURE_UUID],
-                                       uuid.uuid4().hex)
-            layer.changeAttributeValue(feature.id(), fields[FIELD_ORIGIN],
-                                       ORIGIN_INFERENCE)
-            layer.changeAttributeValue(feature.id(), fields[FIELD_RUN_ID],
-                                       str(run_id))
-            source_id += 1
-        if not layer.commitChanges():
-            errors = "; ".join(layer.commitErrors())
-            layer.rollBack()
-            raise IOError("保存推理候选失败: {}".format(errors))
+    def create_inference_candidate(self, label_path, output_path,
+                                   label_class_id, run_id, pixel_window=None):
+        """直接调用 GDAL 四邻域矢量化，在局部推理中只扫描实际像素窗口。"""
+        from osgeo import gdal, ogr
+
+        source = gdal.Open(label_path)
+        if source is None:
+            raise IOError("无法打开推理类别栅格。")
+        if pixel_window is not None:
+            x, y, w, h = [int(pixel_window[key]) for key in
+                          ("col_off", "row_off", "width", "height")]
+            if (min(x, y) < 0 or min(w, h) < 1 or x + w > source.RasterXSize
+                    or y + h > source.RasterYSize):
+                raise ValueError("局部推理像素窗口超出类别栅格。")
+            source = gdal.Translate("", source, format="VRT", srcWin=[x, y, w, h])
+            if source is None:
+                raise IOError("无法打开局部推理像素窗口。")
+        band = source.GetRasterBand(1)
+        if os.path.exists(output_path):
+            raise IOError("推理候选文件已存在。")
+        dataset = ogr.GetDriverByName("GPKG").CreateDataSource(output_path)
+        if dataset is None:
+            raise IOError("无法创建推理候选 GeoPackage。")
+        try:
+            layer = dataset.CreateLayer("candidate", srs=source.GetSpatialRef(),
+                                        geom_type=ogr.wkbPolygon)
+            if layer is None or layer.CreateField(ogr.FieldDefn("label_value", ogr.OFTInteger)) != 0:
+                raise IOError("无法创建推理候选字段。")
+            self._create_fields(layer, ogr)
+            # 与 gdal:polygonize 一样使用波段有效掩膜，排除 NoData。
+            with self._write_transaction(layer):
+                if gdal.Polygonize(band, band.GetMaskBand(), layer, 0, []) != 0:
+                    raise IOError("推理候选矢量化失败。")
+                layer.ResetReading()
+                source_id = 1
+                for feature in layer:
+                    if feature.GetField("label_value") != int(label_class_id):
+                        if layer.DeleteFeature(feature.GetFID()) != 0:
+                            raise IOError("无法过滤非目标类别。")
+                        continue
+                    feature.SetField(FIELD_CLASS_ID, LANDSLIDE_CLASS_ID)
+                    feature.SetField(FIELD_CLASS_NAME, LANDSLIDE_CLASS_NAME)
+                    feature.SetField(FIELD_SOURCE_ID, source_id)
+                    feature.SetField(FIELD_FEATURE_UUID, uuid.uuid4().hex)
+                    feature.SetField(FIELD_ORIGIN, ORIGIN_INFERENCE)
+                    feature.SetField(FIELD_RUN_ID, str(run_id))
+                    if layer.SetFeature(feature) != 0:
+                        raise IOError("无法保存推理候选字段。")
+                    source_id += 1
+        finally:
+            dataset = None
 
     def append_user_geometry(self, session, geometry):
         """将 AI mask 作为用户区域追加，并裁掉重叠的推理区域。"""
-        return self.append_user_geometries(session, [geometry])
+        return self.append_classified(session, [(LANDSLIDE_CLASS_NAME, geometry)])
 
     def append_user_geometries(self, session, geometries):
         """一次写入全部已确认对象，只合成一代草稿。"""
@@ -303,6 +349,13 @@ class DraftComposer:
 
     def append_classified(self, session, objects):
         """按名称分配或复用编号，不以 SAM3 的表格行号作为类别编号。"""
+        # 点选确认只影响局部。批量导入仍逐条消费生成器，无效面沿用完整修复流程。
+        if isinstance(objects, (list, tuple)) and len(objects) == 1:
+            name, geometry = objects[0]
+            polygon = self._as_multipolygon(geometry)
+            if polygon.isGeosValid():
+                return self._append_single(session, name, polygon)
+
         current = QgsVectorLayer(layer_uri(session.generation_path), "current", "ogr")
         if not current.isValid():
             raise IOError("无法读取当前草稿分类。")
@@ -316,16 +369,7 @@ class DraftComposer:
         try:
             for count, (name, geometry) in enumerate(objects, 1):
                 class_id, class_name = classes.resolve(name)
-                feature = QgsFeature(layer.fields())
-                feature.setGeometry(self._as_multipolygon(geometry))
-                feature.setAttribute(FIELD_CLASS_ID, class_id)
-                feature.setAttribute(FIELD_CLASS_NAME, class_name)
-                feature.setAttribute(FIELD_SOURCE_ID, count)
-                feature.setAttribute(FIELD_FEATURE_UUID, uuid.uuid4().hex)
-                feature.setAttribute(FIELD_ORIGIN, ORIGIN_USER)
-                feature.setAttribute(FIELD_RUN_ID, None)
-                if not layer.addFeature(feature):
-                    raise IOError("无法写入 AI 草稿对象。")
+                self._add_user_feature(layer, geometry, class_id, class_name, count)
             if not count or not layer.commitChanges():
                 raise IOError("无法写入 AI 草稿候选。")
         except Exception:
@@ -333,29 +377,85 @@ class DraftComposer:
             raise
         return self.compose(session, candidate, replace_inference=False)
 
+    def _add_user_feature(self, layer, geometry, class_id, class_name, source_id):
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(self._as_multipolygon(geometry))
+        feature.setAttribute(FIELD_CLASS_ID, class_id)
+        feature.setAttribute(FIELD_CLASS_NAME, class_name)
+        feature.setAttribute(FIELD_SOURCE_ID, source_id)
+        feature.setAttribute(FIELD_FEATURE_UUID, uuid.uuid4().hex)
+        feature.setAttribute(FIELD_ORIGIN, ORIGIN_USER)
+        feature.setAttribute(FIELD_RUN_ID, None)
+        if not layer.addFeature(feature):
+            raise IOError("无法写入 AI 草稿对象。")
+
+    def _append_single(self, session, name, polygon):
+        """在已规范化草稿的副本中只融合同类邻面，并从推理面扣除新增区域。"""
+        with self._edit_copy(session, "generation") as (path, layer):
+            class_id, class_name = DraftClasses.from_layer(layer).resolve(name)
+            source_id = layer.maximumValue(layer.fields().indexOf(FIELD_SOURCE_ID)) or 0
+            polygons = [polygon]
+            request = QgsFeatureRequest().setFilterRect(polygon.boundingBox())
+            for other in layer.getFeatures(request):
+                if not other.geometry().intersects(polygon):
+                    continue
+                if other[FIELD_ORIGIN] == ORIGIN_INFERENCE:
+                    self._trim_inference(layer, other, polygon)
+                elif other[FIELD_CLASS_ID] == class_id:
+                    polygons.append(other.geometry())
+                    if not layer.deleteFeature(other.id()):
+                        raise IOError("无法合并相邻的草稿对象。")
+
+            result = QgsGeometry.unaryUnion(polygons) if len(polygons) > 1 else polygon
+            if result.isEmpty() or result.lastError() or not result.isGeosValid():
+                raise ValueError("合并后的草稿几何无效。")
+            parts = result.asGeometryCollection() if result.isMultipart() else [result]
+            for part in parts:
+                source_id += 1
+                self._add_user_feature(layer, part, class_id, class_name, source_id)
+        return path
+
+    def _trim_inference(self, layer, other, polygon):
+        remainder = other.geometry().difference(polygon)
+        if remainder.isNull() or remainder.lastError():
+            raise ValueError("推理区域裁剪失败。")
+        if remainder.isEmpty():
+            ok = layer.deleteFeature(other.id())
+        else:
+            ok = layer.changeGeometry(other.id(), self._as_multipolygon(remainder))
+        if not ok:
+            raise IOError("无法更新重叠的推理对象。")
+
     @contextmanager
-    def _edit_object_copy(self, session, feature_uuid, prefix):
-        """在独立副本中按 UUID 定位单个对象，成功提交并校验后才可发布。"""
-        from qgis.core import QgsExpression
+    def _edit_copy(self, session, prefix):
+        """在独立副本中编辑，成功提交并校验后才可发布。"""
         from .local_project import snapshot_gpkg
 
-        path = session.next_generation_path(prefix)
+        path = session.next_edit_path(prefix)
         snapshot_gpkg(session.generation_path, path)
         layer = QgsVectorLayer(layer_uri(path), prefix, "ogr")
         if not layer.isValid() or not layer.startEditing():
             raise IOError("无法打开草稿副本。")
         try:
-            expression = QgsExpression.createFieldEqualityExpression(FIELD_FEATURE_UUID, feature_uuid)
-            matches = list(layer.getFeatures(QgsFeatureRequest().setFilterExpression(expression).setLimit(2)))
-            if len(matches) != 1:
-                raise ValueError("目标对象已变化，请重新选择。")
-            yield path, layer, matches[0]
+            yield path, layer
             if not layer.commitChanges():
                 raise IOError("无法保存草稿对象变更。")
         except Exception:
             layer.rollBack()
             raise
-        self._assert_generation(path)
+        validated_draft_layer(path, layer)
+
+    @contextmanager
+    def _edit_object_copy(self, session, feature_uuid, prefix):
+        """按 UUID 定位单个待修改对象。"""
+        from qgis.core import QgsExpression
+
+        with self._edit_copy(session, prefix) as (path, layer):
+            expression = QgsExpression.createFieldEqualityExpression(FIELD_FEATURE_UUID, feature_uuid)
+            matches = list(layer.getFeatures(QgsFeatureRequest().setFilterExpression(expression).setLimit(2)))
+            if len(matches) != 1:
+                raise ValueError("目标对象已变化，请重新选择。")
+            yield path, layer, matches[0]
 
     def delete_object(self, session, feature_uuid):
         """只删除选中的对象，允许草稿变空。"""
@@ -378,15 +478,7 @@ class DraftComposer:
                     if result.isNull() or result.isEmpty() or result.lastError():
                         raise ValueError("精修区域与其他用户对象重叠或裁剪失败。")
                 else:
-                    remainder = other.geometry().difference(result)
-                    if remainder.isNull() or remainder.lastError():
-                        raise ValueError("推理区域裁剪失败。")
-                    if remainder.isEmpty():
-                        ok = layer.deleteFeature(other.id())
-                    else:
-                        ok = layer.changeGeometry(other.id(), self._as_multipolygon(remainder))
-                    if not ok:
-                        raise IOError("无法更新重叠的推理对象。")
+                    self._trim_inference(layer, other, result)
             target.setGeometry(self._as_multipolygon(result))
             target[FIELD_ORIGIN] = ORIGIN_USER
             target[FIELD_RUN_ID] = None
@@ -395,11 +487,11 @@ class DraftComposer:
         return path
 
     def build_inference_candidate(self, session, label_path, label_class_id,
-                                  run_id):
+                                  run_id, pixel_window=None):
         """矢量化最新推理栅格，供融合失败后原样重试。"""
         candidate = session.next_generation_path("inference_candidate")
         self.create_inference_candidate(label_path, candidate, label_class_id,
-                                        run_id)
+                                        run_id, pixel_window=pixel_window)
         return candidate
 
     def merge_inference_candidate(self, session, candidate_path, run_id):
@@ -467,7 +559,7 @@ class DraftComposer:
             self._normalise_to_generation(result, destination, None)
         else:
             self.create_empty(destination, session.input_path)
-        self._assert_generation(destination)
+        validated_draft_layer(destination)
         return destination
 
     def merge_inference(self, session, label_path, label_class_id, run_id):
@@ -487,13 +579,12 @@ class DraftComposer:
         workspace = session.directory
         user_current = self._extract_origin(session.generation_path, ORIGIN_USER,
                                             workspace, "users_current")
-        inference_current = self._extract_origin(
-            session.generation_path, ORIGIN_INFERENCE, workspace,
-            "inference_current")
         if candidate_path and replace_inference:
             inference_source = candidate_path
         else:
-            inference_source = inference_current
+            inference_source = self._extract_origin(
+                session.generation_path, ORIGIN_INFERENCE, workspace,
+                "inference_current")
         if candidate_path and not replace_inference:
             user_source = self._merge_sources(
                 [path for path in (user_current, candidate_path) if path],
@@ -521,7 +612,7 @@ class DraftComposer:
             self._normalise_to_generation(result, destination, run_id)
         else:
             self.create_empty(destination, session.input_path)
-        self._assert_generation(destination)
+        validated_draft_layer(destination)
         return destination
 
     def mark_manual_changes(self, layer, snapshot_path):
@@ -557,8 +648,14 @@ class DraftComposer:
                                        original[2] if original else LANDSLIDE_CLASS_NAME)
 
     def _prepare_source(self, path, workspace, name, origin, run_id):
-        if not path or self._feature_count(path) == 0:
+        if not path:
             return None
+        count = self._feature_count(path)
+        if count == 0:
+            return None
+        if (count == 1 and origin == ORIGIN_INFERENCE and run_id
+                and self._single_inference_ready(path, run_id)):
+            return path
         fixed = self._run("native:fixgeometries", {"INPUT": path}, workspace,
                           "{}_fixed".format(name))
         dissolved = self._run("native:dissolve", {
@@ -569,6 +666,24 @@ class DraftComposer:
         parts = self._run("native:multiparttosingleparts", {"INPUT": dissolved},
                           workspace, "{}_parts".format(name))
         return self._apply_metadata(parts, origin, run_id)
+
+    @staticmethod
+    def _single_inference_ready(path, run_id):
+        """单个有效面且已具有本次来源字段时，无需修复、融合和再拆分。"""
+        from osgeo import ogr
+
+        source = ogr.Open(path)
+        layer = source.GetLayer(0)
+        feature = layer.GetNextFeature()
+        if not feature or feature.GetField(FIELD_ORIGIN) != ORIGIN_INFERENCE:
+            return False
+        geometry = feature.GetGeometryRef()
+        if geometry is None or geometry.IsEmpty():
+            return False
+        kind = geometry.GetGeometryName()
+        return (feature.GetField(FIELD_RUN_ID) == str(run_id)
+                and (kind == "POLYGON" or (kind == "MULTIPOLYGON" and geometry.GetGeometryCount() == 1))
+                and geometry.IsValid())
 
     def _apply_metadata(self, path, origin, run_id):
         """在每个 Processing 阶段后恢复草稿来源元数据。"""
@@ -593,13 +708,34 @@ class DraftComposer:
             raise IOError("更新草稿合成元数据失败: {}".format(errors))
         return path
     def _extract_origin(self, path, origin, workspace, name):
+        """按来源在磁盘草稿上过滤，只在混合草稿中复制命中的记录。"""
+        from osgeo import ogr
+
         if not path or not os.path.isfile(path):
             return None
-        result = self._run("native:extractbyexpression", {
-            "INPUT": layer_uri(path),
-            "EXPRESSION": "\"{}\" = '{}'".format(FIELD_ORIGIN, origin),
-        }, workspace, name)
-        return result if self._feature_count(result) else None
+        if origin not in (ORIGIN_USER, ORIGIN_INFERENCE):
+            raise ValueError("无效的草稿来源。")
+        source = ogr.Open(path)
+        layer = source.GetLayerByName(LAYER_NAME) if source is not None else None
+        if layer is None:
+            raise IOError("无法读取当前草稿图层。")
+        total = layer.GetFeatureCount()
+        if layer.SetAttributeFilter(f"{FIELD_ORIGIN} = '{origin}'") != 0:
+            raise IOError("无法按来源筛选草稿。")
+        selected = layer.GetFeatureCount()
+        if selected == 0:
+            return None
+        if selected == total and selected > 0 and source.GetLayerCount() == 1:
+            return path
+        result = os.path.join(workspace, "{}_{}.gpkg".format(name, uuid.uuid4().hex))
+        dataset = ogr.GetDriverByName("GPKG").CreateDataSource(result)
+        try:
+            copied = dataset.CopyLayer(layer, name) if dataset is not None else None
+            if copied is None or copied.GetFeatureCount() != selected:
+                raise IOError("草稿来源筛选结果数量不一致。")
+        finally:
+            dataset = None
+        return result
 
     def _merge_sources(self, sources, workspace, name):
         sources = [source for source in sources
@@ -660,6 +796,16 @@ class DraftComposer:
             LAYER_NAME, srs=source_layer.GetSpatialRef(),
             geom_type=ogr.wkbMultiPolygon)
         self._create_fields(destination_layer, ogr)
+        try:
+            with self._write_transaction(destination_layer):
+                self._copy_generation_features(source_layer, destination_layer, default_run_id)
+        finally:
+            destination_ds = source_ds = None
+
+    @staticmethod
+    def _copy_generation_features(source_layer, destination_layer, default_run_id):
+        from osgeo import ogr
+
         source_id = 1
         seen_feature_uuids = set()
         source_layer.ResetReading()
@@ -689,20 +835,14 @@ class DraftComposer:
             if destination_layer.CreateFeature(feature) != 0:
                 raise IOError("无法写入规范化草稿要素。")
             source_id += 1
-        destination_ds = None
-        source_ds = None
-
-    def _assert_generation(self, path):
-        layer = QgsVectorLayer(layer_uri(path), "draft_check", "ogr")
-        required = {FIELD_CLASS_ID, FIELD_CLASS_NAME, FIELD_SOURCE_ID,
-                    FIELD_FEATURE_UUID, FIELD_ORIGIN, FIELD_RUN_ID}
-        if not layer.isValid() or not required.issubset(
-                {field.name() for field in layer.fields()}):
-            raise IOError("草稿 generation 校验失败: {}".format(path))
 
     def _feature_count(self, path):
-        layer = QgsVectorLayer(path, "count", "ogr")
-        return layer.featureCount() if layer.isValid() else 0
+        from osgeo import ogr
+
+        source = ogr.Open(path)
+        if source is None or source.GetLayerCount() == 0:
+            raise IOError("无法读取草稿合成图层: {}".format(path))
+        return source.GetLayer(0).GetFeatureCount()
 
     def _reference_spatial_ref(self, reference_path, osr):
         if not reference_path:

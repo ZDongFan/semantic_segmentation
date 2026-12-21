@@ -1,8 +1,9 @@
 """子进程内流式写入、派生和校验独立识别批次。"""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 from itertools import islice
 import json
+import os
 import sqlite3
 import uuid
 
@@ -11,7 +12,31 @@ from pyogrio import raw
 from pyproj import CRS, Transformer
 from shapely import from_wkb, orient_polygons, transform
 
-from sam3_common import FIELDS, read_batch
+if __package__:
+    from .sam3_common import FIELDS, read_batch
+else:
+    from sam3_common import FIELDS, read_batch
+
+
+@contextmanager
+def staged_geopackage(path):
+    """仅对串行计算子进程新建的临时包合并刷盘，完成校验后才能发布。"""
+    from pyogrio import get_gdal_config_option, set_gdal_config_options
+
+    if path.exists():
+        raise FileExistsError('成果暂存文件已存在。')
+    option = 'OGR_SQLITE_SYNCHRONOUS'
+    previous = get_gdal_config_option(option)
+    try:
+        # 每个图层、每个批次各自打开驱动。只在未发布的临时包上延迟同步。
+        if previous is None:
+            set_gdal_config_options({option: 'OFF'})
+        yield
+    finally:
+        if previous is None:
+            set_gdal_config_options({option: None})
+    with path.open('r+b') as output:
+        os.fsync(output.fileno())
 
 
 def _area(crs):
@@ -106,14 +131,15 @@ def build(directory, image, crs, config, stats, check, candidates=None, ds=None,
                 yield geom, (uuid.uuid4().hex, name, text, score, None, area(geom),
                              batch_id, source, created)
 
-    for i, target in enumerate(targets):
-        table = f'objects_{i}'
-        count = _write(target_file, table, crs, rows(i, target), check)
-        if preview:
-            before = previous[i]['count'] if i < len(previous) else 0
-            if count != before + int(not replace and target['name'] == config['name']):
-                raise ValueError('父批次对象不匹配，已停止精修。')
-        layers.append(dict(name=target['name'], table=table, count=count))
+    with staged_geopackage(target_file):
+        for i, target in enumerate(targets):
+            table = f'objects_{i}'
+            count = _write(target_file, table, crs, rows(i, target), check)
+            if preview:
+                before = previous[i]['count'] if i < len(previous) else 0
+                if count != before + int(not replace and target['name'] == config['name']):
+                    raise ValueError('父批次对象不匹配，已停止精修。')
+            layers.append(dict(name=target['name'], table=table, count=count))
     manifest = dict(config, batch_id=batch_id, image=image, crs=crs, created_at=created,
                     model='sam3.pt / transformers 5.5.0', layers=layers, targets=targets,
                     parent=parent, stats=stats)

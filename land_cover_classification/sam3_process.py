@@ -1,11 +1,26 @@
 """串行发送 SAM3 操作，按完整 UTF-8 行收集结果。"""
 import json
+import os
 from pathlib import Path
 
 from qgis.PyQt.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, pyqtSignal
 from qgis.core import QgsMessageLog, Qgis
 
-from . import sam_deps_check
+from . import sam_deps_check, sam3_deps_check
+
+
+def _model_stamp():
+    """跨影像复用前核对本地模型及统一运行环境是否仍为同一版本。"""
+    paths = (sam3_deps_check.default_model_path(), sam3_deps_check.ASSETS / 'clip.gz',
+             sam3_deps_check.ROOT / 'sam3_keys.json', Path(sam_deps_check.default_python_executable()))
+    stamp = []
+    try:
+        for path in paths:
+            info = path.stat()
+            stamp.append((path, info.st_ino, info.st_size, info.st_mtime_ns))
+    except OSError:
+        return None
+    return tuple(stamp)
 
 
 class Sam3Process(QObject):
@@ -21,13 +36,45 @@ class Sam3Process(QObject):
         self.timeout = QTimer(self)
         self.timeout.setSingleShot(True)
         self.timeout.timeout.connect(self._kill)
+        self.idle_project = self.stamp = None
+        self.idle_timer = QTimer(self)
+        self.idle_timer.setSingleShot(True)
+        self.idle_timer.timeout.connect(self.close)
+
+    def unbind(self, previous, following):
+        """同一项目换景时立刻丢弃影像和提示，仅短暂保留模型。"""
+        if not following or os.environ.get('LCC_KEEP_RUNNER', '1') == '0':
+            self.close()
+        elif self.idle_project == following:
+            # 旧影像解绑、下一景绑定可能各触发一次工作区刷新。
+            return
+        elif (previous == following and self.process and not self.queue and not self.cancelled
+              and self.stamp and self.process.state() == QProcess.Running):
+            self.start([dict(op='clear_context')])
+            self.idle_project = following
+            self.idle_timer.start(300000)
+        else:
+            self.close()
 
     def start(self, commands):
+        if self.idle_project is not None:
+            self.idle_timer.stop()
+            self.idle_project = None
+            if not commands or commands[0]['op'] != 'set_image':
+                self.close()
+                raise ValueError('切换影像后需要重新登记 SAM3 影像。')
+            if self.stamp != _model_stamp():
+                self.close()
+            elif self.queue == [dict(op='clear_context')]:
+                # 快速连续切换时，新影像必须排在清理确认之后。
+                self.queue.extend(commands)
+                return
         if self.queue:
             raise RuntimeError('正在执行 SAM3 任务。')
         self.cancelled = False
         self.queue = list(commands)
         if self.process is None:
+            self.stamp = _model_stamp()
             self.queue.insert(0, dict(op='init'))
             self.buffer = b''
             self.diagnostics = b''
@@ -78,7 +125,7 @@ class Sam3Process(QObject):
                 self.queue.pop(0)
                 if self.queue:
                     self._send(self.queue[0])
-                else:
+                elif data['op'] != 'clear_context':
                     self.completed.emit(data)
             except Exception as exc:
                 QgsMessageLog.logMessage(line.decode('utf8', 'replace')[:65536], 'SAM3', Qgis.Warning)
@@ -118,6 +165,8 @@ class Sam3Process(QObject):
 
     def close(self):
         self.timeout.stop()
+        self.idle_timer.stop()
+        self.idle_project = self.stamp = None
         self.queue = []
         proc, self.process = self.process, None
         if not proc:

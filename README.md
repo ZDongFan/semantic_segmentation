@@ -6,6 +6,12 @@
 
 模型和权重由外部提供并被 `.gitignore` 忽略。因此远端仓库只保留 `.gitkeep` 是正常状态，不代表本机模型目录为空；模型配置或推理问题应以本机实际存在的 bundle 为准。
 
+## GeoAgent 内网解译服务（试点）
+
+在 [agent_service/](agent_service/) 中独立部署十个 HTTP 工具。通过已登记的影像编号提交整图任务，滑坡使用专用模型及可选 DEM，其他已开放目标使用 SAM3。支持分类统计、对象追问、叠加预览及 GeoPackage、CSV 和滑坡分类栅格下载。服务不连接桌面项目，不改变插件离线工作方式。
+
+参见[试点部署与平台接入](docs/agent_service.md)、[接口说明](docs/agent_api.md)、[验证记录](docs/agent_validation.md)和[双模型性能与复测方法](docs/performance.md)。输出为待复核候选成果。铁骥实际接入和真实遥感分类型精度尚待验收。
+
 ## 主要功能
 
 - 扫描模型根目录下带 `manifest.json` 的 PyTorch 语义分割 bundle，并在模型下拉框中列出；bundle 子目录名由外部模型提供方决定，不作为兼容性判断条件。
@@ -30,7 +36,7 @@
 3. 运行 `land_cover_classification/vendor/sam_runtime/create_sam_venv.bat` 或 `bash land_cover_classification/vendor/sam_runtime/create_sam_venv.sh` 创建插件统一运行环境，也可在打开插件后的安装引导中点击“开始安装”。
 4. 将训练仓导出的 PyTorch bundle 子目录放入 `land_cover_classification/models/semantic_segmentation/`。
 5. 如需使用 AI 辅助编辑，准备 `land_cover_classification/models/sam2/sam2.1_hiera_base_plus.pt`。
-6. 如需 SAM3 智能识别和精修，将权重放在 `land_cover_classification/models/sam3/sam3.pt`，用“运行环境”检查组件并刷新模型。详见 [SAM3 操作](docs/sam3_trial.md)。
+6. 如需 SAM3 智能识别和精修，将权重放在 `land_cover_classification/models/sam3/sam3.pt`，然后打开插件。详见 [SAM3 操作](docs/sam3_trial.md)。
 7. 重启 QGIS，并在插件管理器中启用“铁路工程地质智能遥感解译系统”。
 
 安装入口下载固定的独立 CPython 3.12.12（构建 20251014），创建唯一 venv；不依赖 QGIS/系统 Python。缺少环境时插件可引导安装，也可手动执行 `.bat` 或 `bash create_sam_venv.sh`，实时日志和取消使用相同流程。通用包默认清华镜像，`PIP_INDEX_URL` 可覆盖；Windows/Linux 保留隔离的 `SAM_TORCH_*` 源与 CUDA/CPU 回退，macOS 使用官方 PyPI 并按 CPU 验证。macOS Intel 当前存在官方 Torch/SAM2 依赖冲突。已有环境只验证，不自动删除、修复或重装；模型由外部提供。平台实测范围、固定资产和日志位置见 [安装文档](docs/install.md)。
@@ -114,7 +120,9 @@ semantic_segmentation/
 
 主推理保留 `background=0` 和 `landslide=1`，SAM3 的其他类别按名称分配编号并分色。AI 与手工修改保存为 `origin=user`，模型结果为 `origin=inference`，按“用户区域 ∪ (最新推理区域 - 用户区域)”融合。局部推理仅替换 ROI 内的模型区域；SAM 负点只约束当前预览，不产生持久化排除区域。
 
-每次 AI 追加、原生编辑提交或模型融合，先生成并校验新 GeoPackage，再复用同一可见草稿层切换数据源。成功后登记自动恢复快照；失败保留原草稿。手动保存确认当前快照，同一修订不重复复制。恢复管理展示手动历史、恢复前保留点和最新未手动确认的自动恢复。未提交编辑缓冲不承诺崩溃恢复。
+每次 AI 追加、原生编辑提交或模型融合，先生成并校验新 GeoPackage，再复用同一可见草稿层切换数据源。写入或切换失败时保留原草稿。SAM2、SAM3 单对象编辑先在系统临时目录生成会话草稿，画布更新后在后台写入项目工作文件和自动恢复快照。显示“正在写入自动恢复快照”时可继续点选，异常断电或强制退出只能保证恢复到上一次登记成功的版本。
+
+手动保存会等待后台任务并确认当前快照，同一修订不重复复制。切换影像、打开恢复管理或正常退出时也会等待尚未完成的写入。如果自动恢复登记失败，请保留窗口并重试保存。恢复管理展示手动历史、恢复前保留点和最新未手动确认的自动恢复。未提交编辑缓冲不承诺崩溃恢复。需要移动或备份整个项目目录时，请先正常关闭项目，让 SQLite 完成写入。
 
 切换项目或影像前自动保存，失败停止切换；退出为尽力本地保存，失败保留工作文件并记录路径。影像移除仅解除工作关联，重新加入沿用原 UUID 和草稿。有效零要素草稿也可保存、预览及导出。
 

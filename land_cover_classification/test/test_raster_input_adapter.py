@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import rasterio
@@ -17,6 +18,7 @@ from land_cover_classification.pytorch_inference_core import (
 )
 from land_cover_classification.raster_input_adapter import (
     RasterInputError,
+    RasterInputSession,
     _runtime_probe_payload,
     resolve_source_path,
     source_fingerprint,
@@ -24,6 +26,32 @@ from land_cover_classification.raster_input_adapter import (
 
 
 class RasterInputAdapterTest(unittest.TestCase):
+
+    def test_successful_probe_is_bound_to_source_and_interpreter(self):
+        """连续调用复用探测，伴随文件、解释器或会话变化后重做。"""
+        with tempfile.TemporaryDirectory() as folder, patch(
+                "land_cover_classification.raster_input_adapter.probe_runtime") as probe:
+            source = Path(folder) / "测试.img"
+            exe = Path(folder) / "python"
+            exe.touch()
+            source.touch()
+            session = RasterInputSession()
+            self.addCleanup(session.close)
+            probe.return_value = {"ok": False}
+            self.assertFalse(session.probe(exe, source, {})["ok"])
+            probe.return_value = {"ok": True, "driver": "ENVI"}
+            for _ in range(2):
+                self.assertTrue(session.probe(exe, source, {})["ok"])
+            self.assertEqual(probe.call_count, 2)
+            source.with_suffix(".hdr").write_text("ENVI")
+            session.probe(exe, source, {})
+            source.write_bytes(b"1")
+            session.probe(exe, source, {})
+            exe.write_bytes(b"2")
+            session.probe(exe, source, {})
+            session.clear()
+            session.probe(exe, source, {})
+            self.assertEqual(probe.call_count, 6)
 
     def _write_envi(self, path, count=3):
         profile = {

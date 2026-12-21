@@ -68,8 +68,10 @@ def same_source_path(left, right):
     if not left or not right:
         return False
     try:
-        return (os.path.normcase(os.path.realpath(resolve_source_path(left)))
-                == os.path.normcase(os.path.realpath(resolve_source_path(right))))
+        left, right = resolve_source_path(left), resolve_source_path(right)
+        if os.path.normcase(left) == os.path.normcase(right):
+            return True
+        return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
     except (RasterInputError, OSError, ValueError):
         return False
 
@@ -339,8 +341,32 @@ class RasterInputSession(object):
     def __init__(self):
         self.directory = tempfile.mkdtemp(prefix="lcc_input_adapter_")
         self._cache = {}
+        self._last_probe = None
         self.active_task = None
         self._retired_directories = []
+
+    def probe(self, python_executable, path, environment):
+        """仅复用当前会话最近一次成功的有限窗口探测，不缓存失败。"""
+        def key():
+            info = os.stat(python_executable)
+            return (python_executable, info.st_ino, info.st_size, info.st_mtime_ns,
+                    source_fingerprint(path))
+
+        try:
+            before = key()
+        except (OSError, RasterInputError):
+            before = None
+        if before is not None and self._last_probe and self._last_probe[0] == before:
+            return dict(self._last_probe[1])
+        self._last_probe = None
+        result = probe_runtime(python_executable, path, environment=environment)
+        if before is not None and result.get("ok"):
+            try:
+                if before == key():
+                    self._last_probe = before, dict(result)
+            except (OSError, RasterInputError):
+                pass
+        return result
 
     def cached_path(self, source_path):
         fingerprint = source_fingerprint(source_path)
@@ -362,6 +388,7 @@ class RasterInputSession(object):
     def clear(self):
         self.cancel()
         self._cache.clear()
+        self._last_probe = None
         self._retired_directories.append(self.directory)
         self.directory = tempfile.mkdtemp(prefix="lcc_input_adapter_")
         self._cleanup_retired()
@@ -369,6 +396,7 @@ class RasterInputSession(object):
     def close(self):
         self.cancel()
         self._cache.clear()
+        self._last_probe = None
         self._retired_directories.append(self.directory)
         self._cleanup_retired()
 

@@ -9,6 +9,7 @@ from qgis.PyQt.QtCore import QEvent, QLockFile, QSettings, QTimer, pyqtSignal
 from qgis.core import Qgis, QgsMessageLog
 
 from .local_project import LocalProject, input_fingerprint, snapshot_gpkg
+from .raster_input_adapter import same_source_path
 from .result_attributes import normalize_cartographer, result_context
 
 
@@ -41,6 +42,11 @@ class ProjectPanel(QtWidgets.QWidget):
         self.busy = self.switching = self._started = False
         self._close_running = self._host_closing = self._closed = self._save_error = False
         self._close_outcome = self._retry_action = self._opening_revision = None
+        self._pending_recovery = None
+        self._uploadable = False
+        self._recovery_timer = QTimer(self)
+        self._recovery_timer.setInterval(100)
+        self._recovery_timer.timeout.connect(self._poll_recovery)
         layout = QtWidgets.QVBoxLayout(self)
         hint = QtWidgets.QLabel('创建或打开本地项目，然后选择影像和可选 DEM。\n草稿、历史及恢复状态保存在项目目录中。')
         hint.setWordWrap(True)
@@ -171,13 +177,14 @@ class ProjectPanel(QtWidgets.QWidget):
         except Exception as exc:
             self._close_outcome = 'failed'
             self.exit_notice('保存失败：{}；文件保留在 {}。未提交编辑缓冲不承诺恢复。'.format(
-                exc, self.dialog._draft_session.directory))
+                exc, self.dialog._draft_session.active_directory))
         finally:
             self._close_running = False
         return self._close_outcome
 
     def release_project(self):
         """图层和写入操作结束后释放锁，不删除持久数据。"""
+        self.finish_recovery()
         if self.store:
             self.store.close()
             self.store = None
@@ -220,9 +227,11 @@ class ProjectPanel(QtWidgets.QWidget):
         for name in ('save', 'preview', 'inspect_feature'):
             self.buttons[name].setEnabled(associated and not busy)
         self.buttons['recovery'].setEnabled(self.active and not busy)
-        uploadable = bool(self.store and any(self.store.has_saved_snapshot(row) for row in self.store.images()))
-        self.buttons['upload_results'].setEnabled(uploadable and not busy)
-        self.buttons['upload_results'].setToolTip('功能尚未接入' if uploadable else '请先保存项目中的有效草稿。')
+        # 自动恢复不改变手动保存记录，写入期间避免界面刷新等待项目库的提交锁。
+        if not self._pending_recovery:
+            self._uploadable = bool(self.store and any(self.store.has_saved_snapshot(row) for row in self.store.images()))
+        self.buttons['upload_results'].setEnabled(self._uploadable and not busy)
+        self.buttons['upload_results'].setToolTip('功能尚未接入' if self._uploadable else '请先保存项目中的有效草稿。')
         for name in ('create_project', 'open_project'):
             self.buttons[name].setEnabled(not busy)
         self.projects.setEnabled(not busy)
@@ -404,10 +413,10 @@ class ProjectPanel(QtWidgets.QWidget):
         dem = self.dialog._resolve_dem_path()
         if dem is False:
             raise RuntimeError('请选择有效 DEM。')
-        path = os.path.normcase(os.path.realpath(path))
-        same = self.image and path == os.path.normcase(os.path.realpath(self.image['image_path']))
+        same = self.image and same_source_path(path, self.image['image_path'])
         if same and (dem or None) == self.image['dem_path']:
             return
+        path = os.path.normcase(os.path.realpath(path))
         self._check_idle()
         self.save(manual=False, reason='切换输入前自动保存')
         row = self.store.register_image(path, dem, reference_grid(path))
@@ -482,13 +491,25 @@ class ProjectPanel(QtWidgets.QWidget):
         if not self.active or self.image['project_id'] != self.project['id']:
             raise ValueError('当前影像未关联到所选项目。')
         session = self.dialog._draft_session
-        if not session.is_active or os.path.normcase(os.path.realpath(session.input_path)) != os.path.normcase(os.path.realpath(self.image['image_path'])):
+        if not session.is_active or not same_source_path(session.input_path, self.image['image_path']):
             raise ValueError('当前草稿与项目影像不一致。')
         result_context(self.image['id'], self.project.get('ztz'))
         return {'image_id': self.image['id'], 'ztz': self.project.get('ztz')}
 
+    def _project_generation(self):
+        """复用当前代已登记的项目副本，后台失败时从仍在使用的临时库重试。"""
+        session = self.dialog._draft_session
+        if not session.is_local_edit:
+            return session.generation_path
+        if session.revision and session.revision == self.image['revision']:
+            path = self.store.internal_path(self.image['active_generation'])
+            if path.is_file():
+                return path
+        return self.store.copy_generation(self.image['id'], session.generation_path)
+
     def save(self, exiting=False, manual=True, reason='手动保存'):
         """提交、校验、保存；失败保留旧快照与当前工作文件。"""
+        self.finish_recovery()
         session = self.dialog._draft_session
         if not self.active or not session.is_active:
             return
@@ -499,7 +520,7 @@ class ProjectPanel(QtWidgets.QWidget):
                 raise RuntimeError('草稿编辑提交失败，请解决后重试。')
             from .recovery import validate_source
             validate_source(self, session.generation_path)
-            self.image = self.store.save(self.image['id'], session.generation_path, manual, reason)
+            self.image = self.store.save(self.image['id'], self._project_generation(), manual, reason)
             session.revision = self.image['revision']
             self._save_error = False
             self.refresh_images()
@@ -509,21 +530,58 @@ class ProjectPanel(QtWidgets.QWidget):
             self._save_error = True
             raise
 
-    def record_recovery(self, reason='编辑会话'):
+    def _poll_recovery(self):
+        if self._pending_recovery and self._pending_recovery[0].done():
+            self.finish_recovery()
+            self.dialog._workflow_ui.schedule()
+
+    def finish_recovery(self):
+        """手动提交、切换、恢复和退出先等候已发布版本，过期结果不得覆盖新会话。"""
+        if not self._pending_recovery:
+            return
+        future, image_id, path = self._pending_recovery
+        self._pending_recovery = None
+        self._recovery_timer.stop()
+        session = self.dialog._draft_session
+        try:
+            row = future.result()
+        except Exception as exc:
+            if self.active and self.image['id'] == image_id and session.generation_path == path:
+                self._recovery_failed(path, exc)
+            return
+        if self.active and self.image['id'] == image_id and session.generation_path == path:
+            self.image = row
+            session.revision = row['revision']
+            self._save_error = False
+
+    def _recovery_failed(self, path, exc):
+        self.dialog._draft_session.revision = None
+        self._save_error = True
+        self.label.setText('自动恢复登记失败，工作文件保留：{}'.format(path))
+        self.exit_notice('自动恢复登记失败：{}；保留文件 {}'.format(exc, path))
+
+    def record_recovery(self, reason='编辑会话', background=False):
         """登记失败单独显示，不能把新草稿误报为可靠保存。"""
         session = self.dialog._draft_session
         if not self.active or not session.is_active:
             return
         try:
             self.export_context()
-            self.image = self.store.register_generation(self.image['id'], session.generation_path, reason, self._opening_revision)
+            if background and session.is_local_edit:
+                future = self.store.queue_recovery(self.image['id'], session.generation_path, reason)
+                if self._pending_recovery:
+                    # 尚未开始的旧任务可被新版本覆盖，正在写入的任务由单线程依次完成。
+                    self._pending_recovery[0].cancel()
+                self._pending_recovery = (future, self.image['id'], session.generation_path)
+                session.revision = None
+                self._recovery_timer.start()
+                return
+            self.finish_recovery()
+            self.image = self.store.register_generation(self.image['id'], self._project_generation(), reason, self._opening_revision)
             session.revision = self.image['revision']
             self._save_error = False
         except Exception as exc:
-            session.revision = None
-            self._save_error = True
-            self.label.setText('自动恢复登记失败，工作文件保留：{}'.format(session.generation_path))
-            self.exit_notice('自动恢复登记失败：{}；保留文件 {}'.format(exc, session.generation_path))
+            self._recovery_failed(session.generation_path, exc)
 
     def inspect_feature(self):
         """独立启用地图点选，在非模态浮窗展示单个对象属性。"""
@@ -549,6 +607,7 @@ class ProjectPanel(QtWidgets.QWidget):
 
     def recovery(self):
         from .history_dialogs import RecoveryBrowser
+        self.finish_recovery()
         self._show_history_window('_recovery_browser', RecoveryBrowser)
 
     def _show_history_window(self, name, factory):

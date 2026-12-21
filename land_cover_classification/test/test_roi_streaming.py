@@ -4,6 +4,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import rasterio
@@ -13,6 +14,9 @@ from rasterio.windows import Window
 from land_cover_classification.pytorch_streaming import (
     _expand_window,
     _initialize_roi_outputs,
+    _morphology_pipeline,
+    _output_profile,
+    _postprocess_window,
     _validate_polygon_roi,
     _roi_pixel_window,
     _windows_in_window,
@@ -119,21 +123,61 @@ class DrawnPolygonProtocolTest(unittest.TestCase):
         """三角形外包矩形角落应无效，边界只按像素中心判断。"""
         from rasterio.features import geometry_mask
 
-        geometry = _validate_polygon_roi(self._roi([
-            [0, 0], [10, 0], [0, 10], [0, 0],
-        ]))
-        mask = geometry_mask(
-            [geometry], out_shape=(10, 10),
-            transform=from_origin(0, 10, 1, 1),
-            invert=True, all_touched=False)
-        self.assertTrue(mask[9, 0])
-        self.assertFalse(mask[0, 9])
-        self.assertFalse(mask[0, 0])
-        self.assertEqual(int(mask.sum()), 45)
+        # 斜边恰好压在中心时由 GDAL 决定边界归属，改为分别验证中心两侧。
+        for edge in (9.9, 10.1):
+            geometry = _validate_polygon_roi(self._roi([
+                [0, 0], [edge, 0], [0, edge], [0, 0],
+            ], bounds=(0, 0, edge, edge)))
+            mask = geometry_mask(
+                [geometry], out_shape=(10, 10),
+                transform=from_origin(0, 10, 1, 1),
+                invert=True, all_touched=False)
+            rows, cols = np.indices(mask.shape)
+            np.testing.assert_array_equal(mask, (cols + 0.5) + (9.5 - rows) < edge)
 
 
 class RoiOutputInitializationTest(unittest.TestCase):
     """验证 ROI 外输出符合全尺寸 GeoTIFF 契约。"""
+
+    def test_sparse_roi_matches_full_scan_with_edge_holes_and_diagonal(self):
+        """验证稀疏区域外为 NoData，边界连通背景不会被当成内部小孔。"""
+        with tempfile.TemporaryDirectory() as directory, patch(
+                "land_cover_classification.pytorch_streaming.DEFAULT_BLOCK_SIZE", 32):
+            base = dict(width=263, height=245, crs="EPSG:32650",
+                        transform=from_origin(500000, 3000000, 2, 2))
+            prob, dem, valid = [os.path.join(directory, n + ".tif") for n in ("p", "d", "v")]
+            p_profile = _output_profile(base, "float32", nodata=np.nan, sparse=True)
+            m_profile = _output_profile(base, "uint8", nodata=0, sparse=True)
+            roi = Window(96, 64, 64, 96)
+            bounds = _postprocess_window(263, 245, roi)
+            self.assertEqual(bounds, Window(64, 32, 128, 160))
+            self.assertEqual(_postprocess_window(263, 245, Window(256, 238, 7, 7)), Window(224, 224, 39, 21))
+            data = np.full((96, 64), .9, dtype="float32")
+            data[:24, 9:21] = .1
+            data[20:25, 30:35] = .1
+            data[31, 31] = np.nan
+            with rasterio.open(prob, "w", **p_profile) as pd, rasterio.open(
+                    dem, "w", **m_profile) as dd, rasterio.open(valid, "w", **m_profile) as vd:
+                _initialize_roi_outputs(pd, dd, vd, 263, 245, bounds)
+                pd.write(data, 1, window=roi)
+                vd.write(np.isfinite(data).astype("uint8"), 1, window=roi)
+            with rasterio.open(prob) as pd, rasterio.open(dem) as dd, rasterio.open(valid) as vd:
+                outside = Window(0, 0, 32, 32)
+                self.assertTrue(np.isnan(pd.read(1, window=outside)).all())
+                self.assertFalse(dd.read(1, window=outside).any())
+                self.assertFalse(vd.read(1, window=outside).any())
+            config = dict(morph_closing=True, morph_close_size=4, smooth_boundary=True,
+                          smooth_size=3, fill_holes=True, max_hole_area_m2=1e7, morph_opening=True)
+            results = []
+            for region in (None, bounds):
+                path, counts, stats = _morphology_pipeline(prob, config, directory, valid, bounds=region)
+                with rasterio.open(path) as ds:
+                    results.append((ds.read(1), counts, stats))
+            self.assertEqual(results[0][1:], results[1][1:])
+            np.testing.assert_array_equal(results[0][0], results[1][0])
+            self.assertEqual(results[1][0][64+8, 96+15], 0)
+            self.assertEqual(results[1][0][64+22, 96+32], 1)
+            self.assertEqual(results[1][0][64+31, 96+31], 0)
 
     def test_probability_is_nodata_and_masks_are_invalid(self):
         """未执行模型计算的区域必须显式写为 nodata 和无效。"""

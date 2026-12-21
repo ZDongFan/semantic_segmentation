@@ -20,6 +20,120 @@ class WorkflowUiTest(unittest.TestCase):
     tearDown = fixtures.ProjectWorkflowTest.tearDown
     add_feature = fixtures.ProjectWorkflowTest.add_feature
 
+    def test_roi_candidate_clips_raster_and_preserves_manual_and_outside_features(self):
+        """四邻域构面、ROI 窗口坐标、人工优先及旧推理外部区域须同时成立。"""
+        from osgeo import gdal
+        from qgis.core import QgsFeature, QgsRectangle, QgsVectorLayer
+        from ..draft_session import layer_uri
+
+        self.add_feature()
+        d = self.dialog
+        session = d._draft_session
+        composer = d._draft_composer
+        path = os.path.join(self.root, "进度测试.tif")
+        source = gdal.Open(self.image_path)
+        dst = gdal.GetDriverByName("GTiff").Create(path, 100, 100, 1, gdal.GDT_Byte,
+                                                   options=["TILED=YES", "BIGTIFF=YES"])
+        dst.SetGeoTransform(source.GetGeoTransform())
+        dst.SetProjection(source.GetProjection())
+        band = dst.GetRasterBand(1)
+        band.SetNoDataValue(0)
+        # ROI 内两个仅角点相邻的面，另有一个完全位于 ROI 外的面。
+        for x, y in ((20, 70), (40, 50), (75, 10)):
+            band.WriteRaster(x, y, 20, 20, bytes([1]) * 400)
+        dst = source = None
+        window = dict(col_off=10, row_off=40, width=50, height=55)
+        candidate = composer.build_inference_candidate(session, path, 1, "new", pixel_window=window)
+        layer = QgsVectorLayer(candidate, "候选", "ogr")
+        self.assertTrue(layer.isValid())
+        self.assertEqual(layer.featureCount(), 2)
+        self.assertEqual(layer.extent(), QgsRectangle(500020, 3000010, 500060, 3000050))
+        self.assertEqual({f["source_id"] for f in layer.getFeatures()}, {1, 2})
+        self.assertEqual({f["origin"] for f in layer.getFeatures()}, {"inference"})
+        layer = None
+        # 通过独立图层构造旧推理记录，避免画布的手工编辑钩子把测试要素标记为 user。
+        initial = QgsVectorLayer(layer_uri(session.generation_path), "旧推理", "ogr")
+        self.assertTrue(initial.startEditing())
+        old = QgsFeature(initial.fields())
+        old.setGeometry(QgsGeometry.fromRect(QgsRectangle(500050, 3000030, 500080, 3000050)))
+        for key, value in dict(class_id=1, class_name="landslide", source_id=2, feature_uuid="old-feature",
+                               origin="inference", run_id="old").items():
+            old[key] = value
+        self.assertTrue(initial.addFeature(old))
+        self.assertTrue(initial.commitChanges())
+        initial = None
+        roi = QgsGeometry.fromRect(QgsRectangle(500010, 3000005, 500060, 3000060))
+        before = session.generation_path
+        generation = composer.merge_inference_candidate_in_extent(session, candidate, roi, "new")
+        self.assertEqual(session.generation_path, before)
+        output = QgsVectorLayer(layer_uri(generation), "融合", "ogr")
+        records = list(output.getFeatures())
+        output = None
+        self.assertEqual(sum(f.geometry().area() for f in records if f["origin"] == "user"), 400)
+        self.assertEqual(sum(f.geometry().area() for f in records if f["run_id"] == "old"), 400)
+        self.assertEqual(sum(f.geometry().area() for f in records if f["run_id"] == "new"), 600)
+        self.assertEqual(len({f["feature_uuid"] for f in records}), len(records))
+        self.assertTrue(all(f.geometry().isGeosValid() for f in records))
+        with self.assertRaisesRegex(ValueError, "超出"):
+            composer.build_inference_candidate(session, path, 1, "bad", pixel_window=dict(window, width=95))
+
+    def test_idle_inference_completion_cannot_publish_after_cancel(self):
+        d = self.dialog
+        previous, current = Mock(), Mock()
+        d._process = current
+        d._inference_done = True
+        try:
+            with patch.object(d, "_on_process_completed") as completed:
+                d._finish_reusable_inference(previous)
+                d._cancel_requested = True
+                d._finish_reusable_inference(current)
+                completed.assert_not_called()
+        finally:
+            d._process = None
+
+    def test_mismatched_result_and_early_exit_do_not_publish(self):
+        from qgis.PyQt.QtCore import QProcess
+
+        d = self.dialog
+        d._reuse_inference = True
+        d._label_path = os.path.join(self.root, "当前.tif")
+        d._process = Mock()
+        try:
+            with patch.object(d, "_on_process_completed") as completed, \
+                    patch.object(d, "_log_inference_error") as log, \
+                    patch.object(d, "_on_process_output"), patch.object(d, "_cleanup_process"):
+                d._on_process_finished(0, QProcess.NormalExit)
+                self.assertIn("完成事件", log.call_args.args[0])
+                d._consume_process_output('LCC_EVENT {"event":"done","label_path":"旧.tif"}\n')
+                d._process.kill.assert_called_once()
+                d._on_process_finished(0, QProcess.NormalExit)
+                self.assertIn("不匹配", log.call_args.args[0])
+                completed.assert_not_called()
+        finally:
+            d._process = None
+
+    def test_split_utf8_and_final_fragment_keep_diagnostics(self):
+        from .. import land_cover_classification_dialog as dialog_module
+
+        d = self.dialog
+        data = ('重复诊断\r\n重复诊断\n'
+                'LCC_EVENT {"event":"progress","value":91,"stage":"postprocess","status":"后处理"}\n'
+                'LCC_EVENT {"event":"error","message":"推理失败",'
+                '"details":["外层","底层异常"],"traceback":"异常栈"}').encode("utf-8")
+        for start in range(0, len(data), 5):
+            d._consume_process_output(data[start:start+5])
+        self.assertEqual(d.progressBar.value(), 91)
+        self.assertFalse(d._process_error_message)
+        d._consume_process_output(b"", final=True)
+        self.assertEqual(d._process_error_details, ["外层", "底层异常"])
+        self.assertEqual(d._process_output_buffer, b"")
+        with patch.object(dialog_module, "QgsMessageLog") as logger:
+            d._log_inference_error(d._inference_error_text(2))
+            message = logger.logMessage.call_args.args[0]
+        self.assertEqual(message.count("重复诊断"), 1)
+        for entry in ("推理失败", "外层", "底层异常", "异常栈"):
+            self.assertIn(entry, message)
+
     def test_fresh_profile_without_language(self):
         """首次启用插件时，用户配置可能还没有语言设置。"""
         from .. import classFactory
@@ -34,7 +148,9 @@ class WorkflowUiTest(unittest.TestCase):
                 patch.object(pytorch_deps_check, "check_runtime", side_effect=AssertionError("启动时探测了依赖")):
             self.dialog.check_runtime_on_startup()
             installer = self.dialog._runtime_install_dialog
-            self.dialog._workflow_ui.runtime_button.click()
+            self.assertNotIn("运行环境", [button.text() for button in
+                                       self.dialog.findChildren(QtWidgets.QPushButton)])
+            self.dialog.check_runtime_on_startup()
             self.assertIs(self.dialog._runtime_install_dialog, installer)
             self.assertTrue(installer._start.isEnabled())
             self.assertFalse(installer._running)
@@ -344,10 +460,143 @@ class WorkflowUiTest(unittest.TestCase):
             "MULTIPOLYGON (((500050 3000050,500060 3000050,500060 3000060,500050 3000060,500050 3000050)))")
         generation = d._draft_session.generation_path
         d.aiAppendDraftBtn.setEnabled(True)
-        d.aiAppendDraftBtn.click()
+        with patch.object(d._draft_composer, "_run", side_effect=AssertionError("单对象不应整层合成")):
+            d.aiAppendDraftBtn.click()
         self.assertNotEqual(d._draft_session.generation_path, generation)
         self.assertIsNone(d._ai_preview_geometry)
         self.assertTrue(any(f["origin"] == "user" for f in d._draft_layer.getFeatures()))
+
+    def test_ai_recovery_does_not_block_next_object(self):
+        """阻塞快照写入期间仍能继续编辑，保存等待最后版本并复用已完成的快照。"""
+        from threading import Event
+        from ..local_project import LocalProject
+        from ..recovery import validate_source
+
+        d = self.dialog
+        d._workflow_ui.refresh()
+        results = d._workflow_ui.sam3.results
+        started, resume = Event(), Event()
+        writer = LocalProject._write_recovery
+
+        def delayed(*args):
+            started.set()
+            if not resume.wait(10):
+                raise TimeoutError("写入草稿阻塞了主线程")
+            return writer(*args)
+
+        geometry = QgsGeometry.fromWkt("POLYGON ((500010 3000010,500020 3000010,"
+                                       "500020 3000020,500010 3000020,500010 3000010))")
+        with patch.object(LocalProject, "_write_recovery", staticmethod(delayed)):
+            try:
+                d._write_ai_geometry_to_draft(geometry, 1)
+                self.assertTrue(started.wait(2))
+                geometry.translate(30, 0)
+                results.publish([("建筑", geometry)])
+                self.assertEqual(d._draft_layer.featureCount(), 2)
+                self.assertFalse(self.panel.is_saved)
+                self.assertIsNone(d._draft_session.revision)
+                d._workflow_ui.refresh()
+                self.assertIn("正在写入自动恢复快照", d._workflow_ui.summary.text())
+            finally:
+                resume.set()
+            self.panel.save()
+        self.assertIsNone(self.panel._pending_recovery)
+        self.assertTrue(self.panel.is_saved)
+        row = self.panel.image
+        working = self.panel.store.internal_path(row["active_generation"])
+        self.assertEqual(str(working.parent), self.panel.store.working_directory(row["id"]))
+        self.assertEqual(validate_source(self.panel, str(working)), 2)
+        self.assertEqual(validate_source(self.panel, self.panel.store.snapshot(row["id"], row["draft_id"])), 2)
+
+    def test_ai_close_reopens_latest_pending_edit(self):
+        """连续写入后直接退出，重开项目仍要恢复最后一次写入的对象和类别。"""
+        d = self.dialog
+        d._workflow_ui.refresh()
+        results = d._workflow_ui.sam3.results
+        geometry = QgsGeometry.fromWkt("POLYGON ((500010 3000010,500020 3000010,"
+                                       "500020 3000020,500010 3000020,500010 3000010))")
+        for name in ("滑坡", "建筑", "河流"):
+            results.publish([(name, geometry)])
+            geometry.translate(25, 0)
+        self.assertIsNotNone(self.panel._pending_recovery)
+        expected = {f["feature_uuid"]: f["class_name"] for f in d._draft_layer.getFeatures()}
+        self.assertEqual(len(expected), 3)
+        d.close()
+        self.assertIsNone(self.panel._pending_recovery)
+        self.panel.reset_close_state()
+        self.panel.refresh_images()
+        self.panel.images.setCurrentIndex(1)
+        self.panel.open_image()
+        self.assertEqual({f["feature_uuid"]: f["class_name"] for f in d._draft_layer.getFeatures()}, expected)
+        self.assertTrue(self.panel.is_saved)
+
+    def test_ai_background_failure_retains_working_file(self):
+        """自动恢复失败要告知用户，保留编辑结果并允许手动重试。"""
+        from ..local_project import LocalProject
+        self.add_feature()
+        d = self.dialog
+        with patch.object(LocalProject, "_write_recovery", side_effect=OSError("磁盘已满")):
+            d._write_ai_geometry_to_draft(next(d._draft_layer.getFeatures()).geometry(), 1)
+            self.panel.finish_recovery()
+        self.assertTrue(self.panel._save_error)
+        self.assertFalse(self.panel.is_saved)
+        self.assertTrue(os.path.isfile(d._draft_session.generation_path))
+        self.panel.save()
+        self.assertTrue(self.panel.is_saved)
+
+    def test_single_ai_write_preserves_unrelated_objects_and_rolls_back(self):
+        """连续追加只融合相交同类面，保留推理来源、异类对象和失败前的版本。"""
+        import uuid
+        from qgis.core import QgsFeature, QgsRectangle, QgsVectorLayer
+        from ..draft_session import layer_uri
+
+        def rect(left, right):
+            return QgsGeometry.fromRect(QgsRectangle(500000 + left, 3000010, 500000 + right, 3000020))
+
+        d = self.dialog
+        d._workflow_ui.refresh()
+        results = d._workflow_ui.sam3.results
+        self.assertTrue(d._ensure_draft_session())
+        session = d._draft_session
+        initial = QgsVectorLayer(layer_uri(session.generation_path), "推理草稿", "ogr")
+        self.assertTrue(initial.startEditing())
+        for index, geometry in enumerate([rect(10, 30), rect(40, 50)], 1):
+            feature = QgsFeature(initial.fields())
+            feature.setGeometry(geometry)
+            for key, value in dict(class_id=1, class_name="landslide", source_id=index,
+                                   feature_uuid=uuid.uuid4().hex, origin="inference", run_id="run").items():
+                feature[key] = value
+            self.assertTrue(initial.addFeature(feature))
+        self.assertTrue(initial.commitChanges())
+        initial = None
+        d._publish_draft_generation(session.generation_path)
+        layer = d._draft_layer
+        with patch.object(d._draft_composer, "_run", side_effect=AssertionError("单对象不应整层合成")):
+            d._write_ai_geometry_to_draft(rect(20, 50), 1)
+            d._warn.assert_not_called()
+            results.publish([("建筑", rect(18, 23))])
+            building = next(f for f in layer.getFeatures() if f["class_name"] == "建筑")
+            results.publish([("滑坡", rect(15, 25))])
+        self.assertIs(d._draft_layer, layer)
+        features = list(layer.getFeatures())
+        self.assertEqual(len(features), 3)
+        self.assertEqual(len({f["feature_uuid"] for f in features}), 3)
+        self.assertEqual(len({f["source_id"] for f in features}), 3)
+        self.assertEqual({(f["origin"], f["class_id"]): f.geometry().area() for f in features},
+                         {("user", 1): 350, ("user", 2): 50, ("inference", 1): 50})
+        self.assertEqual(next(f["run_id"] for f in features if f["origin"] == "inference"), "run")
+        self.assertEqual(next(f["feature_uuid"] for f in features if f["class_id"] == 2),
+                         building["feature_uuid"])
+        def fail_write(*args):
+            raise IOError("模拟写入失败")
+
+        before = session.generation_path
+        with patch.object(d._draft_composer, "_add_user_feature", new=fail_write):
+            with self.assertRaisesRegex(IOError, "模拟写入失败"):
+                results.publish([("滑坡", rect(10, 50))])
+        self.assertEqual(session.generation_path, before)
+        self.assertEqual({f["feature_uuid"] for f in layer.getFeatures()},
+                         {f["feature_uuid"] for f in features})
 
     def test_busy_still_rejects_changing_image_binding(self):
         self.dialog._ai_appending = True

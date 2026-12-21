@@ -8,6 +8,7 @@ import re
 import torch
 from torch.nn import functional as F
 from transformers import CLIPTokenizer, Sam3Model, Sam3TrackerModel
+from transformers.initialization import no_init_weights
 
 from sam3_common import PromptMismatch
 
@@ -63,8 +64,11 @@ class Model:
         torch.set_num_threads(min(4, torch.get_num_threads()))
         self.tokenizer = _tokenizer(resources / 'clip.gz')
         state = _convert(torch.load(weights, weights_only=True, mmap=True, map_location='cpu'))
-        self.pcs = Sam3Model(Sam3Model.config_class())
-        self.pvs = Sam3TrackerModel(Sam3TrackerModel.config_class())
+        # 两个分支随后都会严格加载完整权重，无需先为大矩阵生成随机数。
+        # 保留 CPU 构造，确保未包含在权重中的旋转位置编码也有真实数据。
+        with no_init_weights():
+            self.pcs = Sam3Model(Sam3Model.config_class())
+            self.pvs = Sam3TrackerModel(Sam3TrackerModel.config_class())
         self.pvs.vision_encoder.backbone = self.pcs.vision_encoder.backbone
         for prefix, model in [('pcs.', self.pcs), ('pvs.', self.pvs)]:
             params = {}
@@ -110,12 +114,33 @@ class Model:
 
     @torch.inference_mode()
     def detect(self, vision, prompt, shape, threshold):
-        output = self.pcs(vision_embeds=vision, text_embeds=prompt[0], attention_mask=prompt[1])
-        scores = (output.pred_logits.sigmoid() * output.presence_logits.sigmoid())[0]
-        for idx in (scores >= threshold).nonzero().flatten().tolist():
-            mask = F.interpolate(output.pred_masks[:, idx:idx+1].sigmoid(), shape,
-                                 mode='bilinear', align_corners=False)[0, 0]
-            yield (mask > 0.5).cpu().numpy(), float(scores[idx])
+        # 文字和视觉提示已经合并。沿用 SAM3 的最终层评分，空窗口跳过掩膜解码。
+        features = vision.fpn_hidden_states[:-1]
+        text, valid = prompt
+        encoded = self.pcs.detr_encoder(
+            vision_features=[features[-1]], vision_pos_embeds=[vision.fpn_position_encoding[-2]],
+            text_features=text, text_mask=valid)
+        decoded = self.pcs.detr_decoder(
+            vision_features=encoded.last_hidden_state, vision_pos_encoding=encoded.pos_embeds_flattened,
+            text_features=encoded.text_features, text_mask=valid, spatial_shapes=encoded.spatial_shapes)
+        queries = decoded.intermediate_hidden_states
+        logits = self.pcs.dot_product_scoring(
+            decoder_hidden_states=queries, text_features=encoded.text_features, text_mask=valid)[-1].squeeze(-1)
+        scores = (logits.sigmoid() * decoded.presence_logits[-1].sigmoid())[0]
+        indices = (scores >= threshold).nonzero().flatten()
+        if not indices.numel():
+            return
+        selected = scores.index_select(0, indices).tolist()
+        # 保持完整查询维度和原始顺序，避免改变矩阵计算精度。只分批放大入选掩膜。
+        output = self.pcs.mask_decoder(
+            decoder_queries=queries[-1], backbone_features=list(features),
+            encoder_hidden_states=encoded.last_hidden_state, prompt_features=text, prompt_mask=valid)
+        for start in range(0, len(selected), 8):
+            batch = indices[start:start+8]
+            logits = output.pred_masks[0].index_select(0, batch)[:, None]
+            masks = F.interpolate(logits.sigmoid(), shape, mode='bilinear', align_corners=False)
+            pixels = (masks[:, 0] > 0.5).cpu().numpy()
+            yield from zip(pixels, selected[start:start+8])
 
     @torch.inference_mode()
     def encode_refine(self, rgb):

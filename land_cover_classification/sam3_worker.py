@@ -39,7 +39,7 @@ class Worker:
         except Exception as exc:
             message = str(exc)
             if isinstance(exc, ImportError):
-                message = f'SAM3 依赖加载失败，请在“运行环境”中检查统一环境。{exc}'
+                message = f'SAM3 依赖加载失败，请检查插件安装日志。{exc}'
             elif 'out of memory' in message.lower():
                 message = 'SAM3 显存或内存不足，请释放资源后重试。'
             emit(op=op, ok=False, cancelled=self.cancel.is_set(), error=message,
@@ -58,7 +58,7 @@ class Worker:
         if op in ('init', 'set_image', 'clear_context', 'segment'):
             self.refine_cache.clear()
         if op == 'clear_context':
-            self.image = self.preview = None
+            self.image = self.preview = self.path = self.bands = None
             self.targets = []
             return {}
         if op == 'init':
