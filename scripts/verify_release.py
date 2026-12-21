@@ -59,8 +59,9 @@ def sources():
                                   "cpython_packages/" + ARCHIVE))
     files.extend(RT + "licenses/" + name + ".txt" for name in ("CLIP", "ANTLR", "PretrainedModels", "EfficientNet"))
     files.extend(RT + "wheels/" + name for name in WHEELS)
-    files.extend(f"{RT}locks/{os_name}-x86_64/{group}.txt" for os_name in ("windows", "linux")
-                 for group in ("common", "cpu", "cu126", "cu128"))
+    lock_files = [f"{RT}locks/{os_name}-x86_64/{group}.txt" for os_name in ("windows", "linux")
+                  for group in ("common", "cpu", "cu126", "cu128")]
+    files.extend(lock_files)
     result = {name: checked(SRC / name) for name in files}
     result["LICENSE"] = checked(ROOT / "LICENSE")
     data = json.loads(result[RT + "runtime_manifest.json"].read_text("utf8"))
@@ -75,9 +76,18 @@ def sources():
     expected.update({RT + "wheels/" + n: v["sha256"] for n, v in data["wheels"].items()})
     for name in ("sam3_keys.json", RT + "assets/clip.gz"):
         expected[name] = data["assets"][name]["sha256"]
-    for spec in data["platforms"].values():
-        for item in spec["locks"].values():
-            expected[RT + item["file"]] = item["sha256"]
+    locks = {RT + item["file"]: item["sha256"] for spec in data["platforms"].values()
+             for item in spec["locks"].values()}
+    if locks.keys() != set(lock_files):
+        raise ValueError("依赖锁清单与发布白名单不符")
+    # 仅核对清单中的锁时兼容 CRLF，ZIP 与源码仍逐字节比对。
+    for name, digest in locks.items():
+        actual = hashlib.sha256(result[name].read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        if actual != digest:
+            raise ValueError(
+                f"依赖锁校验失败 {result[name]}，清单预期 SHA-256 {digest}，标准化后实际 SHA-256 {actual}。"
+                "文件可能已损坏或与当前运行环境清单版本不一致。"
+            )
     for name, digest in expected.items():
         if sha(result[name]) != digest:
             raise ValueError(f"发布资源校验失败 {name}")

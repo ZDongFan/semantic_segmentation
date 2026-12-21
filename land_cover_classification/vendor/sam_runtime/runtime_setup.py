@@ -333,9 +333,13 @@ def local_platform():
                         version if libc == "glibc" else "")
 
 
-def checksum(path):
+def check_regular_file(path):
     if path.is_symlink() or not path.is_file() or getattr(path.stat(), "st_file_attributes", 0) & 1024:
         raise ValueError(f"拒绝异常文件 {path}")
+
+
+def checksum(path):
+    check_regular_file(path)
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         while chunk := stream.read(2**20):
@@ -345,10 +349,21 @@ def checksum(path):
 
 
 def locked_rows(info):
-    path = HERE / info["file"]
-    if checksum(path) != info["sha256"]:
-        raise ValueError(f"依赖锁校验失败 {path}")
-    rows = path.read_text("utf8").splitlines()
+    """仅将依赖锁的 CRLF 还原为生成时的 LF，直接解析通过校验的字节。"""
+    relative = Path(info["file"])
+    if relative.parts[:1] != ("locks",) or ".." in relative.parts or relative.suffix != ".txt":
+        raise ValueError(f"无效依赖锁路径 {relative}")
+    path = HERE / relative
+    check_regular_file(path)
+    check_cancelled()
+    content = path.read_bytes().replace(b"\r\n", b"\n")
+    actual = hashlib.sha256(content).hexdigest()
+    if actual != info["sha256"]:
+        raise ValueError(
+            f"依赖锁校验失败 {path}，清单预期 SHA-256 {info['sha256']}，标准化后实际 SHA-256 {actual}。"
+            "文件可能已损坏或与当前运行环境清单版本不一致。"
+        )
+    rows = content.decode("utf8").splitlines()
     if not rows or not all(re.fullmatch(r"[\w-]+==[\w.+-]+ --hash=sha256:[a-f0-9]{64}", r) for r in rows):
         raise ValueError(f"无效依赖锁 {path}")
     return rows

@@ -139,6 +139,8 @@ macOS 不探测 CUDA，从官方 PyPI 安装平台匹配的 Torch/torchvision wh
 
 Torch 步骤清除通用 `PIP_*` 来源配置、禁用 pip 配置文件，使用 `--isolated` 和显式索引，仅接受 wheel，ABI/平台由 pip 选择。Windows/Linux 从 runtime_manifest.json 读取平台锁，校验锁、预置资源和 wheel 哈希，再以 --no-index 和 --no-deps 安装。依赖缓存位于插件运行目录 downloads 下，按平台、计算模式与锁哈希分组。自定义 HTTPS CUDA 索引地址以 cu128 或 cu126 结尾，SAM_TORCH_PACKAGES 可指定包名或清单内精确版本，指定本地构建后不允许跨构建回退。只有显式请求 SAM2_BUILD_CUDA=1、CUDA 运算通过且具有 nvcc 和编译器时才尝试可选扩展。默认使用预制基础 wheel。
 
+依赖锁 `locks/**/*.txt` 的 SHA-256 以 LF 换行为准。安装、已有环境验证和发布检查只在内存中把 CRLF 转成 LF，兼容 Windows 检出的 CRLF 及混合换行，无需重新克隆或手动转换。单独的 CR、BOM、空格、空行和末尾换行的增删仍会导致校验失败。Python 归档、wheel、预置资源和发布 ZIP 均按原始字节校验，包内文件必须与打包时的源码逐字节一致。
+
 **macOS Intel 当前没有完整官方 Torch/SAM2 组合。** [PyPI Torch 文件列表](https://pypi.org/pypi/torch/json) 中官方 macOS x86_64 wheel 最高为 2.2.2；当前 [SAM2 1.1.0 源包](https://pypi.org/project/sam2/1.1.0/) 要求 `torch>=2.5.1`、`torchvision>=0.20.1`。安装器明确报告此依赖冲突并保留 Python、venv 及日志，不安装旧 Torch、不降级到 SAM1。Python 资产可用不能据此标记完整支持。
 
 ### 日志和常见错误
@@ -149,6 +151,7 @@ Torch 步骤清除通用 `PIP_*` 来源配置、禁用 pip 配置文件，使用
 | Linux/macOS 安装日志 | `<sam_runtime>/logs/install-*.log`；界面额外保存 `qgis-install-*.log` |
 | GitHub 下载中断、代理或 TLS 错误 | 保留 curl 原始错误、退出码、部分下载路径；不创建成功缓存，不关闭 TLS 校验 |
 | SHA-256 不匹配、越界归档 | 停止解压/安装，显示具体缓存或归档成员；不自动换版本 |
+| 依赖锁校验失败 | 对照日志中的路径、清单预期 SHA-256 和标准化后实际 SHA-256，检查锁文件是否损坏或与 `runtime_manifest.json` 来自不同版本。请使用同一发布包中的配套文件 |
 | Python/SSL/SQLite 启动错误 | 保留解释器路径、异常及堆栈，停止创建 venv |
 | `No matching distribution`、`ResolutionImpossible` | 保留 pip 原始版本和冲突信息；不解除 Torch 约束或切换 SAM 后端 |
 | 已有异常环境或目录冲突 | 显示目标和固定入口路径，保留原目录及模型 |
