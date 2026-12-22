@@ -1,7 +1,6 @@
 """项目阶段浏览和当前影像滑坡上传。"""
 
 import os
-from pathlib import Path
 
 from qgis.PyQt import QtWidgets as W
 from qgis.PyQt.QtCore import QAbstractItemModel, QModelIndex, Qt, QTimer
@@ -246,7 +245,8 @@ class UploadDialog(W.QDialog):
                 return
             self.identity = self.panel.upload_identity()
             context = QgsCoordinateTransformContext(QgsProject.instance().transformContext())
-            self.task = UploadExportTask(dialog._draft_session.generation_path, context)
+            self.task = UploadExportTask(dialog._draft_session.generation_path, context,
+                                         self.panel.image['image_path'])
             self.task.status.connect(self.status.setText)
             self.task.prepared.connect(self._prepared)
             if not QgsApplication.taskManager().addTask(self.task):
@@ -255,7 +255,7 @@ class UploadDialog(W.QDialog):
             self.task = None
             self._failure(str(exc))
 
-    def _prepared(self, directory, error):
+    def _prepared(self, directory, zip_path, error):
         self.task = None
         if self.closed:
             cleanup_directory(directory)
@@ -268,7 +268,7 @@ class UploadDialog(W.QDialog):
             if self.identity != self.panel.upload_identity():
                 raise ValueError('当前草稿已切换，请重新打开上传窗口。')
             self.status.setText('正在上传…')
-            self.client.upload_landslide(self.stage_id, Path(directory.name) / 'landslide.zip')
+            self.client.upload_landslide(self.stage_id, zip_path)
         except Exception as exc:
             self._failure(str(exc))
 

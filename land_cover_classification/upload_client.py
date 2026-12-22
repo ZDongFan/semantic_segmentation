@@ -2,6 +2,7 @@
 
 import json
 import re
+from pathlib import Path
 
 from qgis.PyQt.QtCore import QByteArray, QFile, QIODevice, QObject, QTimer, QUrl, pyqtSignal
 from qgis.PyQt.QtNetwork import (
@@ -91,7 +92,8 @@ class UploadClient(QObject):
         stage.setBody(QByteArray(stage_id.encode('ascii')))
         multipart.append(stage)
         part = QHttpPart()
-        file_header = b'form-data; name="file"; filename="landslide.zip"'
+        filename = Path(zip_path).name
+        file_header = 'form-data; name="file"; filename="{}"'.format(filename).encode('utf-8')
         part.setRawHeader(b'Content-Disposition', file_header)
         part.setRawHeader(b'Content-Type', b'application/zip')
         part.setBodyDevice(source)

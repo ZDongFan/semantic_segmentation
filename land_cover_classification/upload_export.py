@@ -1,5 +1,6 @@
 """从已提交的草稿副本生成仅包含滑坡的 WGS84 上传包。"""
 
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -19,7 +20,7 @@ from .result_attributes import RESULT_FIELDS
 
 
 UPLOAD_FIELD_NAMES = ('lx', 'hdfx', 'cd', 'pjkd', 'mj', 'wzcf', 'yfys', 'jytz', 'bz')
-FILES = tuple('landslide.' + ext for ext in ('shp', 'shx', 'dbf', 'prj', 'cpg'))
+SHAPE_EXTENSIONS = ('.shp', '.shx', '.dbf', '.prj', '.cpg')
 
 
 def cleanup_directory(directory):
@@ -38,7 +39,7 @@ def _check(feedback):
         raise InterruptedError('上传已取消。')
 
 
-def _write_shape(source, root, transform_context, feedback):
+def _write_shape(source, shape_path, transform_context, feedback):
     """只在任务线程创建图层与处理上下文，避免读取主线程的可见图层。"""
     layer = validated_draft_layer(str(source))
     if not layer.crs().isValid():
@@ -63,7 +64,7 @@ def _write_shape(source, root, transform_context, feedback):
         return result
 
     service = ExportService()
-    parts = service.dissolve_parts(layer, str(root), run)
+    parts = service.dissolve_parts(layer, str(shape_path.parent), run)
     pieces = QgsVectorLayer(parts, '滑坡斑块', 'ogr')
     if not pieces.isValid() or pieces.crs() != layer.crs():
         raise ValueError('无法读取滑坡斑块或坐标系不一致。')
@@ -77,7 +78,7 @@ def _write_shape(source, root, transform_context, feedback):
         raise ValueError('无法设置 WGS84 椭球。')
     definitions = {field.name: field for field in RESULT_FIELDS}
     fields = service.append_fields(QgsFields(), (definitions[key] for key in UPLOAD_FIELD_NAMES))
-    writer = service._writer(str(root / FILES[0]), target, QgsWkbTypes.MultiPolygon,
+    writer = service._writer(str(shape_path), target, QgsWkbTypes.MultiPolygon,
                              'ESRI Shapefile', fields, context=transform_context)
     count = 0
     try:
@@ -107,18 +108,22 @@ def _write_shape(source, root, transform_context, feedback):
         del writer
 
 
-def build_package(generation, directory, transform_context, feedback, status):
+def build_package(generation, directory, transform_context, feedback, status, *, image_path):
     """使用独立工作目录，分块压缩和校验，返回可上传的 ZIP 路径。"""
     root = Path(directory)
+    # 项目路径在 Windows 下可能已转成小写，取原始影像文件名并仅去掉最后一个扩展名。
+    stem = Path(image_path).resolve().stem
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', stem)
+    path = root / (stem + '_landslide.zip')
+    files = tuple(path.with_suffix(ext).name for ext in SHAPE_EXTENSIONS)
     source = root / 'source.gpkg'
     _check(feedback)
     snapshot_gpkg(generation, source)
     _check(feedback)
-    _write_shape(source, root, transform_context, feedback)
+    _write_shape(source, root / files[0], transform_context, feedback)
     status('正在生成 ZIP 压缩包…')
-    path = root / 'landslide.zip'
     with ZipFile(path, 'x', compression=ZIP_DEFLATED) as archive:
-        for name in FILES:
+        for name in files:
             _check(feedback)
             if not (root / name).stat().st_size:
                 raise IOError('上传文件为空：{}'.format(name))
@@ -131,9 +136,9 @@ def build_package(generation, directory, transform_context, feedback, status):
     if path.stat().st_size > config.MAX_UPLOAD_BYTES:
         raise ValueError('上传文件超过 512 MiB 限制。')
     with ZipFile(path) as archive:
-        if tuple(archive.namelist()) != FILES:
+        if tuple(archive.namelist()) != files:
             raise IOError('上传文件清单不完整。')
-        for name in FILES:
+        for name in files:
             with archive.open(name) as entry:
                 while entry.read(1024 * 1024):
                     _check(feedback)
@@ -144,11 +149,13 @@ class UploadExportTask(QgsTask):
     """临时目录在任务完成时移交弹窗，取消时由任务自行清理。"""
 
     status = pyqtSignal(str)
-    prepared = pyqtSignal(object, str)
+    prepared = pyqtSignal(object, object, str)
 
-    def __init__(self, generation, transform_context):
+    def __init__(self, generation, transform_context, image_path):
         super().__init__('生成滑坡上传包', QgsTask.CanCancel)
         self.generation = generation
+        self.image_path = image_path
+        self.zip_path = None
         self.context = transform_context
         self.feedback = None
         self.directory = None
@@ -165,8 +172,8 @@ class UploadExportTask(QgsTask):
             if self.isCanceled():
                 return False
             self.directory = TemporaryDirectory(prefix='lcc_upload_')
-            build_package(self.generation, self.directory.name, self.context,
-                          self.feedback, self.status.emit)
+            self.zip_path = build_package(self.generation, self.directory.name, self.context,
+                                          self.feedback, self.status.emit, image_path=self.image_path)
             return True
         except Exception as exc:
             self.error = str(exc)
@@ -180,5 +187,5 @@ class UploadExportTask(QgsTask):
         if not success or self.isCanceled():
             cleanup_directory(self.directory)
             self.directory = None
-        self.prepared.emit(self.directory, self.error or '上传已取消。')
+        self.prepared.emit(self.directory, self.zip_path, self.error or '上传已取消。')
         self.directory = None
