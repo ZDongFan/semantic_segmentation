@@ -91,3 +91,5 @@ python -m unittest land_cover_classification.test.test_local_project land_cover_
 Windows 可使用实际安装目录的 `python-qgis-ltr.bat`，无显示测试可设置 `QT_QPA_PLATFORM=offscreen`。AI 鼠标及 E 键回归另包含 `test_ai_mouse_release`、`test_ai_append_shortcut`；旧测试顶层导入 `utilities`，测试进程需将 `land_cover_classification/test/` 加入 `sys.path`。`test_roi_streaming` 使用统一推理 runtime 的 Python 执行；不要向 QGIS 安装 rasterio、PyTorch 或 SAM。
 
 测试使用临时本地项目和合成影像，项目工作流对 socket 连接设置立即失败并断言调用数为零。失败注入覆盖文件发布、元数据事务、恢复、保存及退出。不要为了验证热重载用户正在编辑的会话。新增模块必须加入 `pb_tool.cfg`；完成修改后运行 CodeGraph sync 和 status。
+
+上传回归使用独立 QGIS Python，在仓库根目录运行 `python -m unittest land_cover_classification.test.test_upload_client land_cover_classification.test.test_upload_tree land_cover_classification.test.test_upload_export land_cover_classification.test.test_upload_dialog land_cover_classification.test.test_upload_workflow`。网络契约测试使用本机回环服务与模拟签名，工作流用合成影像和独立草稿，均不调用业务网关。真实联调会写入接收端，应使用指定测试阶段并核对受理及后台解析结果。

@@ -178,7 +178,8 @@ class WorkflowUi(QObject):
     def busy(self):
         d = self.dialog
         p = d._project_panel
-        return bool(self.sam3.busy or p.busy or p.switching or d._process is not None
+        return bool(self.sam3.busy or p.busy or p.switching or p.upload_window is not None
+                    or d._process is not None
                     or getattr(d, "_adapter_busy", False)
                     or d._ai_predicting or d._ai_appending
                     or getattr(d, "_export_busy", False)

@@ -2324,14 +2324,14 @@ class LandCoverClassificationDialog(QtWidgets.QDialog, FORM_CLASS):
             return False
         return True
 
-    def _commit_layer_if_needed(self, layer):
+    def _commit_layer_if_needed(self, layer, *, preserve_edits=False):
         if not self._layer_is_usable(layer):
             return False
         if layer.isEditable():
             if not layer.commitChanges():
                 self._warn("提交草稿层编辑失败:{}".format(layer.commitErrors()))
                 panel = getattr(self, "_project_panel", None)
-                if not (panel and panel._close_running):
+                if not preserve_edits and not (panel and panel._close_running):
                     layer.rollBack()
                 return False
             if layer is self._draft_layer and not self._draft_commit_completed:

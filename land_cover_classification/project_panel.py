@@ -1,4 +1,4 @@
-"""本地项目、影像关联、持久草稿及上传占位入口。"""
+"""本地项目、影像关联、持久草稿及手动上传入口。"""
 
 import json
 import os
@@ -43,7 +43,7 @@ class ProjectPanel(QtWidgets.QWidget):
         self._close_running = self._host_closing = self._closed = self._save_error = False
         self._close_outcome = self._retry_action = self._opening_revision = None
         self._pending_recovery = None
-        self._uploadable = False
+        self.upload_window = None
         self._recovery_timer = QTimer(self)
         self._recovery_timer.setInterval(100)
         self._recovery_timer.timeout.connect(self._poll_recovery)
@@ -159,6 +159,8 @@ class ProjectPanel(QtWidgets.QWidget):
 
     def save_on_exit(self, host=False):
         """同轮退出仅尽力保存一次，失败和忙碌均保留文件。"""
+        if self.upload_window is not None:
+            self.upload_window.reject()
         self._host_closing = self._host_closing or host
         if self._close_running or self._close_outcome is not None:
             return self._close_outcome or 'skipped'
@@ -227,11 +229,10 @@ class ProjectPanel(QtWidgets.QWidget):
         for name in ('save', 'preview', 'inspect_feature'):
             self.buttons[name].setEnabled(associated and not busy)
         self.buttons['recovery'].setEnabled(self.active and not busy)
-        # 自动恢复不改变手动保存记录，写入期间避免界面刷新等待项目库的提交锁。
-        if not self._pending_recovery:
-            self._uploadable = bool(self.store and any(self.store.has_saved_snapshot(row) for row in self.store.images()))
-        self.buttons['upload_results'].setEnabled(self._uploadable and not busy)
-        self.buttons['upload_results'].setToolTip('功能尚未接入' if self._uploadable else '请先保存项目中的有效草稿。')
+        uploadable = associated and self.dialog._draft_layer.featureCount() > 0
+        self.buttons['upload_results'].setEnabled(uploadable and not busy)
+        self.buttons['upload_results'].setToolTip(
+            '上传当前影像全部滑坡，确认时提交编辑。' if uploadable else '请打开影像并生成非空草稿。')
         for name in ('create_project', 'open_project'):
             self.buttons[name].setEnabled(not busy)
         self.projects.setEnabled(not busy)
@@ -621,12 +622,29 @@ class ProjectPanel(QtWidgets.QWidget):
         window.raise_()
         window.load()
 
+    def upload_identity(self):
+        """绑定当前项目、影像和可见草稿，避免把旧选择用于其他成果。"""
+        self.export_context()
+        dialog = self.dialog
+        layer = dialog._draft_layer
+        generation = dialog._draft_session.generation_path
+        if (not dialog._layer_is_usable(layer) or layer.featureCount() <= 0
+                or not same_source_path(dialog._input_path, self.image['image_path'])
+                or not os.path.samefile(dialog._draft_layer_source_path(layer) or '.', generation)):
+            raise ValueError('请检查当前影像与非空草稿的关联。')
+        return self.project['id'], self.image['id'], layer.id(), generation
+
     def upload_results(self):
-        """预留独立入口，不保存、不打包、不请求网络。"""
-        self.selected_project()
-        saved = [row for row in self.store.images() if row['draft_id']]
-        if not saved:
-            raise ValueError('项目没有有效已保存草稿。')
-        for row in saved:
-            self.store.snapshot(row['id'], row['draft_id'])
-        self.label.setText('成果上传功能尚未接入，当前成果已保存在本地，可通过导出功能生成文件。')
+        """仅在用户点击时连接上传服务。"""
+        from .upload_dialog import UploadDialog
+        if self.upload_window is None:
+            window = UploadDialog(self)
+            self.upload_window = window
+            window.finished.connect(self._upload_closed)
+            window.show()
+            window.client.login()
+
+    def _upload_closed(self):
+        window, self.upload_window = self.upload_window, None
+        window.deleteLater()
+        self.dialog._workflow_ui.schedule()

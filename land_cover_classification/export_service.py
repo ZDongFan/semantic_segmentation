@@ -71,9 +71,7 @@ class ExportService:
                 distance.measureArea(geometry), QgsUnitTypes.AreaSquareMeters)
             values = build_result_attributes(image_id, ztz, mj=mj)
             # DBF 不能静默把极小面积舍为零，也不能溢出字段宽度。
-            stored = "{:.3f}".format(values["mj"])
-            if float(stored) <= 0 or len(stored) > 24:
-                raise ValueError("面积超出 Shapefile Double(24,3) 可表示范围。")
+            self.checked_area(values["mj"])
             return values
 
         # 写出前逐面校验，避免无效面积破坏已有成果；不把整层驻留内存。
@@ -174,18 +172,32 @@ class ExportService:
 
         # 每次导出独立中间目录，允许连续导出不同格式或重试发布。
         workdir = tempfile.mkdtemp(prefix="export_", dir=session.directory)
+        return self.dissolve_parts(layer_uri(session.generation_path), workdir, processing.run)
+
+    @staticmethod
+    def dissolve_parts(source, workdir, run):
+        """按类别融合并拆分斑块，调用方提供所属线程的处理环境。"""
         dissolved = os.path.join(workdir, "export_dissolved.gpkg")
         parts = os.path.join(workdir, "export_parts.gpkg")
-        processing.run("native:dissolve", {
-            "INPUT": layer_uri(session.generation_path),
+        run("native:dissolve", {
+            "INPUT": source,
             "FIELD": [FIELD_CLASS_ID, FIELD_CLASS_NAME],
             "SEPARATE_DISJOINT": False,
             "OUTPUT": dissolved,
         })
-        return processing.run("native:multiparttosingleparts", {
+        return run("native:multiparttosingleparts", {
             "INPUT": dissolved,
             "OUTPUT": parts,
         })["OUTPUT"]
+
+    @staticmethod
+    def checked_area(value):
+        """面积必须能用 DBF 三位小数表示，防止溢出或舍入为零。"""
+        import math
+        stored = "{:.3f}".format(value)
+        if not math.isfinite(value) or float(stored) <= 0 or len(stored) > 24:
+            raise ValueError("面积超出 Shapefile Double(24,3) 可表示范围。")
+        return value
 
     def _public_fields(self):
         """返回最终成果允许写出的公开字段。"""
@@ -193,14 +205,19 @@ class ExportService:
         fields.append(QgsField(FIELD_CLASS_ID, QVariant.Int))
         fields.append(QgsField(FIELD_CLASS_NAME, QVariant.String, "", 80))
         fields.append(QgsField(FIELD_SOURCE_ID, QVariant.Int))
+        return self.append_fields(fields, RESULT_FIELDS)
+
+    @staticmethod
+    def append_fields(fields, definitions):
+        """按指定顺序添加标准成果字段。"""
         types = {"string": QVariant.String, "text": QVariant.String,
                  "integer": QVariant.Int, "date": QVariant.Date, "float": QVariant.Double}
-        for field in RESULT_FIELDS:
+        for field in definitions:
             fields.append(QgsField(field.name, types[field.kind], "",
                                    field.shape_width, field.precision))
         return fields
 
-    def _writer(self, path, crs, wkb_type, driver_name, fields=None):
+    def _writer(self, path, crs, wkb_type, driver_name, fields=None, *, context=None):
         out_dir = os.path.dirname(path) or "."
         os.makedirs(out_dir, exist_ok=True)
         options = QgsVectorFileWriter.SaveVectorOptions()
@@ -210,7 +227,7 @@ class ExportService:
         public_fields = fields or self._public_fields()
         writer = QgsVectorFileWriter.create(
             path, public_fields, wkb_type, crs,
-            QgsProject.instance().transformContext(), options)
+            context if context is not None else QgsProject.instance().transformContext(), options)
         if writer.hasError() != QgsVectorFileWriter.NoError:
             message = writer.errorMessage()
             del writer

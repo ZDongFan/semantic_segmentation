@@ -178,7 +178,7 @@ class WorkflowUiTest(unittest.TestCase):
         self.panel.save()
         ui = self.dialog._workflow_ui
         ui.refresh()
-        self.assertTrue(self.panel.buttons['upload_results'].isEnabled())
+        self.assertFalse(self.panel.buttons['upload_results'].isEnabled())
         self.assertTrue(self.dialog.exportRasterBtn.isEnabled())
 
     def test_missing_draft_disables_only_current_draft_actions(self):

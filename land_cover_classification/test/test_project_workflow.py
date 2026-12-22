@@ -251,7 +251,7 @@ class ProjectWorkflowTest(unittest.TestCase):
         self._exports()
         self.assertFalse(self.panel.is_saved)
 
-    def test_upload_placeholder_does_not_write_or_save(self):
+    def test_cancel_before_confirm_does_not_write_or_save(self):
         self.add_feature()
         self.panel.save()
         self.add_feature()
@@ -259,11 +259,14 @@ class ProjectWorkflowTest(unittest.TestCase):
         before = {str(p): file_digest(p) for p in paths if p.is_file()}
         self.dialog._workflow_ui.refresh()
         self.assertTrue(self.panel.buttons['upload_results'].isEnabled())
-        self.panel.buttons['upload_results'].click()
+        with patch('land_cover_classification.upload_client.UploadClient.login') as login:
+            self.panel.buttons['upload_results'].click()
+            login.assert_called_once()
+            self.panel.upload_window.reject()
         after = {str(p): file_digest(p) for p in paths if p.is_file()}
         self.assertEqual(before, after)
         self.assertFalse(self.panel.is_saved)
-        self.assertIn('尚未接入', self.panel.label.text())
+        self.assertIsNone(self.panel.upload_window)
 
     def test_project_lock_and_bad_open_keep_current(self):
         other = LandCoverClassificationDialog(self.iface)
